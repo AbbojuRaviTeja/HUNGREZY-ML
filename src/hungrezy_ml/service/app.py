@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 
 from hungrezy_ml.config import get_paths
 from hungrezy_ml.service.bundle import latest_version, load_bundle
+from hungrezy_ml.service.contract_v1 import MlItem, MlRecommendRequest, MlRecommendResponse
 from hungrezy_ml.service.engine import RecommendationEngine, UnknownRestaurantError
 from hungrezy_ml.service.schemas import (
     BatchRequest,
@@ -76,6 +77,30 @@ health = APIRouter(tags=["health"])
 recs = APIRouter(tags=["recommendations"])
 restaurants = APIRouter(prefix="/restaurants", tags=["restaurants"])
 cuisines = APIRouter(prefix="/cuisines", tags=["cuisines"])
+v1 = APIRouter(prefix="/v1", tags=["v1 backend contract"])
+
+
+@v1.post("/recommendations", response_model=MlRecommendResponse)
+def v1_recommend(body: MlRecommendRequest, engine: Engine) -> MlRecommendResponse:
+    rows = engine.recommend_profile(body)
+    return MlRecommendResponse(
+        model_version=engine.version,
+        items=[MlItem(business_id=b, score=s, reason=r) for b, s, r in rows],
+    )
+
+
+@v1.get("/restaurants/{business_id}/similar", response_model=MlRecommendResponse)
+def v1_similar(
+    business_id: str, engine: Engine, k: Annotated[int, Query(ge=1, le=500)] = 20
+) -> MlRecommendResponse:
+    try:
+        rows = engine.similar_ids(business_id, k)
+    except UnknownRestaurantError:
+        raise HTTPException(status_code=404, detail="unknown restaurant") from None
+    return MlRecommendResponse(
+        model_version=engine.version,
+        items=[MlItem(business_id=b, score=s, reason=r) for b, s, r in rows],
+    )
 
 
 @health.get("/health", response_model=HealthResponse)
@@ -167,7 +192,7 @@ def create_app(
         yield
 
     app = FastAPI(title="HUNGREZY ML service", version="0.1.0", lifespan=lifespan)
-    for r in (health, recs, restaurants, cuisines):
+    for r in (health, v1, recs, restaurants, cuisines):
         app.include_router(r)
     return app
 

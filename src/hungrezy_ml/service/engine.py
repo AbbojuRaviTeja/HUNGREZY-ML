@@ -26,6 +26,7 @@ from hungrezy_ml.recsys.content import preference_tokens
 from hungrezy_ml.recsys.context import distance_relevance, haversine_km, mmr_rerank
 from hungrezy_ml.recsys.hybrid import normalize_scores
 from hungrezy_ml.service.bundle import ModelBundle
+from hungrezy_ml.service.contract_v1 import MlRecommendRequest, decayed_weights
 from hungrezy_ml.service.schemas import (
     PreferenceAck,
     PreferenceUpdate,
@@ -265,3 +266,55 @@ class RecommendationEngine:
             liked_business_ids=known,
             unknown_business_ids=unknown,
         )
+
+    # ------------------------------------------------------------------ v1 contract
+
+    def recommend_profile(self, req: MlRecommendRequest) -> list[tuple[str, float, str]]:
+        """Score from a profile sent by the backend (see contract_v1.py).
+
+        Returns (business_id, score, reason) for the top k open, non-excluded places.
+        Location and live business rules are applied by the backend, which over-fetches.
+        """
+        b = self.bundle
+        positives, dismissed = decayed_weights(req.profile.interactions)
+        liked = {self.item_index[x]: w for x, w in positives.items() if x in self.item_index}
+
+        toks = preference_tokens(req.profile.cuisines + req.profile.dietary)
+        toks += [f"price={p}" for p in req.profile.price_levels if 1 <= p <= 4]
+        docs = b.content.item_docs
+        parts: list[tuple[float, np.ndarray]] = [(0.3, self._pop)]
+        for i, w in liked.items():  # liked places shape the content profile, by weight
+            toks += docs[i] * max(1, round(w))
+        if toks:
+            prof = b.content.profile_from_tokens(toks)
+            if prof.nnz:
+                parts.append((0.4, normalize_scores(b.content.score_profiles(prof))[0]))
+        if liked:
+            items = np.fromiter(liked.keys(), dtype=np.int64)
+            vals = np.fromiter(liked.values(), dtype=np.float64)
+            x = b.als.fold_in(items, vals)
+            parts.append((0.3, normalize_scores((x @ b.als.item_factors_.T)[None, :])[0]))
+        total = sum(w for w, _ in parts)
+        scores = sum(w * s for w, s in parts) / total
+
+        eligible = self._open.copy()
+        for x in set(req.exclude_business_ids) | dismissed:
+            i = self.item_index.get(x)
+            if i is not None:
+                eligible[i] = False
+        idx, sc = top_k(scores[None, :], req.k, eligible=eligible)
+        wanted = {c for c in req.profile.cuisines}
+        wanted |= {c for i in liked for c in self._cuisines[i]}
+        strategy = "personalized" if liked else ("preferences" if toks else "popular")
+        ids = b.items["business_id"].to_numpy()
+        return [
+            (str(ids[i]), round(float(s), 6), self._reasons(int(i), strategy, wanted)[0])
+            for i, s in zip(idx[0], sc[0], strict=True)
+            if i >= 0
+        ]
+
+    def similar_ids(self, business_id: str, k: int) -> list[tuple[str, float, str]]:
+        return [
+            (r.business_id, r.score, r.reasons[0] if r.reasons else "Similar place")
+            for r in self.similar_restaurants(business_id, k)
+        ]
