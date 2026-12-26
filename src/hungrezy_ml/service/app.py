@@ -19,6 +19,7 @@ from hungrezy_ml.config import get_paths
 from hungrezy_ml.service.bundle import latest_version, load_bundle
 from hungrezy_ml.service.contract_v1 import MlItem, MlRecommendRequest, MlRecommendResponse
 from hungrezy_ml.service.engine import RecommendationEngine, UnknownRestaurantError
+from hungrezy_ml.service.metrics import install as install_metrics
 from hungrezy_ml.service.schemas import (
     BatchRequest,
     BatchResponse,
@@ -73,6 +74,13 @@ def filters_from_query(
 
 Filters = Annotated[RecommendationFilters, Depends(filters_from_query)]
 
+
+def _count(request: Request, strategy: str, n: int) -> None:
+    m = getattr(request.app.state, "metrics", None)
+    if m is not None:
+        m.recommended.labels(strategy=strategy).inc(n)
+
+
 health = APIRouter(tags=["health"])
 recs = APIRouter(tags=["recommendations"])
 restaurants = APIRouter(prefix="/restaurants", tags=["restaurants"])
@@ -81,8 +89,9 @@ v1 = APIRouter(prefix="/v1", tags=["v1 backend contract"])
 
 
 @v1.post("/recommendations", response_model=MlRecommendResponse)
-def v1_recommend(body: MlRecommendRequest, engine: Engine) -> MlRecommendResponse:
+def v1_recommend(body: MlRecommendRequest, engine: Engine, request: Request) -> MlRecommendResponse:
     rows = engine.recommend_profile(body)
+    _count(request, "v1", len(rows))
     return MlRecommendResponse(
         model_version=engine.version,
         items=[MlItem(business_id=b, score=s, reason=r) for b, s, r in rows],
@@ -120,8 +129,9 @@ def model_info(engine: Engine) -> dict:
 
 
 @recs.get("/users/{user_id}/recommendations", response_model=RecommendationResponse)
-def recommend(user_id: str, engine: Engine, f: Filters) -> RecommendationResponse:
+def recommend(user_id: str, engine: Engine, f: Filters, request: Request) -> RecommendationResponse:
     strategy, items = engine.recommend(user_id, f)
+    _count(request, strategy, len(items))
     return RecommendationResponse(
         user_id=user_id, strategy=strategy, model_version=engine.version, items=items
     )
@@ -189,9 +199,11 @@ def create_app(
             except FileNotFoundError:
                 app.state.engine = None
                 log.warning("no model bundle in %s; serving health endpoints only", d)
+        app.state.metrics.set_model(app.state.engine.version if app.state.engine else None)
         yield
 
     app = FastAPI(title="HUNGREZY ML service", version="0.1.0", lifespan=lifespan)
+    install_metrics(app)
     for r in (health, v1, recs, restaurants, cuisines):
         app.include_router(r)
     return app

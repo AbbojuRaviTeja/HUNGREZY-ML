@@ -281,3 +281,10 @@ def test_app_loads_latest_bundle_from_disk(bundle, tmp_path):
         assert c.get("/ready").json()["model_version"] == "vtest"
         meta = json.loads((tmp_path / "vtest" / "metadata.json").read_text())
         assert c.get("/model").json()["n_users"] == meta["n_users"]
+
+
+def test_default_versions_are_unique_and_time_sorted():
+    inter, rest = synthetic_data()
+    a = build_bundle(inter, rest, als_factors=2, als_iterations=1).version
+    b = build_bundle(inter, rest, als_factors=2, als_iterations=1).version
+    assert a != b and sorted([b, a]) == [a, b]

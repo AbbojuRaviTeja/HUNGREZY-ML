@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -127,7 +128,8 @@ def build_bundle(
     content = ContentBasedRecommender(item_documents(items)).fit(explicit)
     als = ALSRecommender(factors=als_factors, iterations=als_iterations, seed=seed).fit(positives)
     return ModelBundle(
-        version=version or datetime.now(UTC).strftime("v%Y%m%d%H%M%S"),
+        # Time-sortable (latest_version relies on it) and unique even within one second.
+        version=version or f"v{datetime.now(UTC):%Y%m%d%H%M%S%f}-{uuid.uuid4().hex[:6]}",
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
         user_ids=list(enc.user_ids),
         items=items,

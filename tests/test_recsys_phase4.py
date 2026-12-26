@@ -242,3 +242,12 @@ def test_cuisine_similarity():
     assert sim.loc["Ramen", "Japanese"] == pytest.approx(5 / np.sqrt(5 * 10))
     assert sim.loc["Ramen", "Pizza"] == 0.0
     assert np.allclose(np.diag(sim), 1.0)
+
+
+def test_item_documents_after_parquet_roundtrip(tmp_path):
+    # Regression: Parquet returns list columns as numpy arrays, not Python lists.
+    df = pd.DataFrame({"cuisines": [["Thai", "Noodles"], []], "price_range": [2.0, np.nan]})
+    df.to_parquet(tmp_path / "r.parquet")
+    back = pd.read_parquet(tmp_path / "r.parquet")
+    assert isinstance(back["cuisines"].iloc[0], np.ndarray)
+    assert item_documents(back) == [["cuisine=thai", "cuisine=noodles", "price=2"], []]

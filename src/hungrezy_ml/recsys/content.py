@@ -40,7 +40,10 @@ def item_documents(restaurants: pd.DataFrame) -> list[list[str]]:
     """Token lists in restaurant order. Expects processed restaurants columns."""
     docs = []
     for row in restaurants.itertuples(index=False):
-        toks = [f"cuisine={_norm(c)}" for c in (getattr(row, "cuisines", None) or [])]
+        # Parquet returns list columns as numpy arrays, so never rely on truthiness here.
+        raw = getattr(row, "cuisines", None)
+        cuisines = [] if raw is None else list(raw)
+        toks = [f"cuisine={_norm(c)}" for c in cuisines]
         price = getattr(row, "price_range", None)
         if price is not None and not pd.isna(price):
             toks.append(f"price={int(price)}")
