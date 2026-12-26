@@ -154,6 +154,22 @@ IMPLICIT_EVENTS = DataFrameSchema(
     strict=False,
 )
 
+APP_EVENTS = DataFrameSchema(
+    {
+        "event_id": Column("int64", Check.gt(0), unique=True),
+        "user_id": Column(str, Check.str_startswith("app:")),
+        "business_id": Column(str),
+        "event_type": Column(
+            "category",
+            Check.isin(["impression", "view", "click", "save", "unsave", "dismiss"]),
+        ),
+        "event_ts": Column("datetime64[ms]", valid_timestamp()),
+        "rank": Column("Int32", Check.ge(0), nullable=True),
+        "model_version": Column(str),
+    },
+    strict=True,
+)
+
 CHECKINS = DataFrameSchema(
     {
         "business_id": Column(str),
@@ -173,6 +189,7 @@ SCHEMAS: dict[str, DataFrameSchema] = {
     "tips": TIPS,
     "implicit_events": IMPLICIT_EVENTS,
     "checkins": CHECKINS,
+    "app_events": APP_EVENTS,
 }
 
 

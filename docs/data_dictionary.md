@@ -159,6 +159,23 @@ the signal, and weighting them is a modelling choice.
 | `event_ts` | datetime64[ms] | When the event happened. |
 | `source` | category | `yelp` for dataset events; `app` for events exported from the HUNGREZY-B backend. |
 
+## app_events.parquet
+
+Behaviour of HUNGREZY's own users, imported from the backend's `Interaction` table with
+`python -m hungrezy_ml.data.app_events <export.jsonl>`. Not written by the pipeline:
+each import appends, deduplicated on `event_id`, so overlapping exports are harmless.
+Kept apart from `implicit_events` because app users are not Yelp users.
+
+| Column | Type | Description |
+|---|---|---|
+| `event_id` | int64 | The backend `Interaction.id`; unique. |
+| `user_id` | string | Backend user UUID with an `app:` prefix, so it can never collide with a Yelp ID. |
+| `business_id` | string | → `restaurants.business_id` (the backend's `yelpBusinessId`). Restaurants unknown to the models are skipped on export. |
+| `event_type` | category | `impression`, `view`, `click`, `save`, `unsave` or `dismiss`. An impression is not a negative. |
+| `event_ts` | datetime64[ms] | When it happened, naive UTC. |
+| `rank` | Int32 | Position in the list the user saw, when the backend recorded it; else null. |
+| `model_version` | string | Model that produced the list, when recorded; else empty. |
+
 ## checkins.parquet
 
 Restaurant-level visit events, exploded from Yelp's comma-separated check-in list.

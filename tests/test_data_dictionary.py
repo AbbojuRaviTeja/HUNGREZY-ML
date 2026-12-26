@@ -7,6 +7,7 @@ import pytest
 
 from conftest import make_business, make_review, make_tip, make_user, write_jsonl
 from hungrezy_ml.config import ProjectPaths
+from hungrezy_ml.data.app_events import APP_EVENT_COLUMNS
 from hungrezy_ml.data.ingest import convert_entity
 from hungrezy_ml.data.pipeline import PROCESSED_TABLES, load_processed, run_pipeline
 from hungrezy_ml.data.yelp_schema import get_spec
@@ -52,7 +53,11 @@ def processed(tmp_path_factory):
 
 
 def test_every_processed_table_has_a_section():
-    assert set(documented_columns()) == set(PROCESSED_TABLES)
+    assert set(documented_columns()) == set(PROCESSED_TABLES) | {"app_events"}
+
+
+def test_app_events_section_matches_columns():
+    assert documented_columns()["app_events"] == set(APP_EVENT_COLUMNS)
 
 
 @pytest.mark.parametrize("table", PROCESSED_TABLES)
