@@ -27,9 +27,11 @@ Complexity: O(nnz) to fit, O(I) per user to score. Cold start: works for brand-n
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Literal
 
 import numpy as np
+import pandas as pd
 import scipy.sparse as sp
 
 from hungrezy_ml.recsys.base import Recommender
@@ -93,3 +95,68 @@ class PopularityRecommender(Recommender):
         self._check_fitted()
         users = np.asarray(users).ravel()
         return np.broadcast_to(self.item_scores_, (users.size, self.item_scores_.size)).copy()
+
+
+# ---------------------------------------------------------------- check-ins
+#
+# Yelp check-ins have no user, so they cannot personalise. They do say two things that
+# ratings do not: how many people actually go (ratings come from a small, opinionated
+# minority) and WHEN they go.
+#
+# Decayed visit popularity:  pop_i = sum_c 2^(-(T - t_c) / h)
+#   a check-in last month counts more than one in 2012; closed-then-reopened or
+#   declining places stop riding on old fame.
+#
+# Hour-of-day profile with Dirichlet smoothing towards the global hourly pattern p_h:
+#   P(h | i) = (n_ih + m * p_h) / (n_i + m)
+#   With few check-ins (n_i << m) the estimate stays near the global pattern; with many
+#   it follows the restaurant's own. m is the prior's weight in pseudo-check-ins. This
+#   is the same shrinkage idea as the Bayesian weighted rating above.
+# Time relevance at hour h:  rel_i(h) = P(h | i) / max_h' P(h' | i), in (0, 1]: how busy
+#   the place is at h compared with its own peak (a breakfast cafe scores low at 22:00).
+
+
+@dataclass
+class CheckinFeatures:
+    popularity: np.ndarray  # (I,) decayed check-in count
+    hourly: np.ndarray  # (I, 24) smoothed P(hour | item); rows sum to 1
+    n_checkins: int
+
+    def hour_relevance(self, hour: int) -> np.ndarray:
+        if not 0 <= hour <= 23:
+            raise ValueError("hour must be in 0..23")
+        return self.hourly[:, hour] / self.hourly.max(axis=1)
+
+
+def checkin_features(
+    checkins: pd.DataFrame,
+    item_ids: pd.Index,
+    *,
+    cutoff: pd.Timestamp | None = None,
+    half_life_days: float | None = 365.0,
+    prior_strength: float = 24.0,
+) -> CheckinFeatures:
+    """Item-level features from check-ins strictly before `cutoff` (default: all of them)."""
+    if prior_strength <= 0:
+        raise ValueError("prior_strength must be positive")
+    n_items = len(item_ids)
+    ts = pd.to_datetime(checkins["checkin_ts"])
+    item = item_ids.get_indexer(checkins["business_id"])
+    keep = item >= 0
+    if cutoff is not None:
+        keep &= (ts < cutoff).to_numpy()
+    item, ts = item[keep], ts[keep]
+    ref = cutoff if cutoff is not None else (ts.max() if len(ts) else pd.Timestamp(0))
+
+    if half_life_days is None:
+        w = np.ones(len(item))
+    else:
+        w = 0.5 ** ((ref - ts).dt.total_seconds().to_numpy() / 86_400.0 / half_life_days)
+    popularity = np.bincount(item, weights=w, minlength=n_items).astype(np.float64)
+
+    counts = np.zeros((n_items, 24))
+    np.add.at(counts, (item, ts.dt.hour.to_numpy()), 1.0)
+    total = counts.sum(axis=0)
+    p_h = total / total.sum() if total.sum() > 0 else np.full(24, 1 / 24)
+    hourly = (counts + prior_strength * p_h) / (counts.sum(axis=1, keepdims=True) + prior_strength)
+    return CheckinFeatures(popularity=popularity, hourly=hourly, n_checkins=len(item))
