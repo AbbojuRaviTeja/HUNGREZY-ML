@@ -25,6 +25,7 @@ class RecommendationFilters(BaseModel):
     include_closed: bool = False
     exclude_business_ids: list[str] = Field(default_factory=list, max_length=500)
     diversity: float = Field(default=0.0, ge=0.0, le=1.0)
+    hour: int | None = Field(default=None, ge=0, le=23)  # local hour, for time-of-day relevance
 
 
 class RecommendedRestaurant(BaseModel):

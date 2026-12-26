@@ -57,6 +57,7 @@ def filters_from_query(
     include_closed: bool = False,
     exclude: Annotated[list[str] | None, Query(max_length=500)] = None,
     diversity: Annotated[float, Query(ge=0, le=1)] = 0.0,
+    hour: Annotated[int | None, Query(ge=0, le=23)] = None,
 ) -> RecommendationFilters:
     if (lat is None) != (lon is None):
         raise HTTPException(status_code=422, detail="lat and lon must be given together")
@@ -69,6 +70,7 @@ def filters_from_query(
         include_closed=include_closed,
         exclude_business_ids=exclude or [],
         diversity=diversity,
+        hour=hour,
     )
 
 

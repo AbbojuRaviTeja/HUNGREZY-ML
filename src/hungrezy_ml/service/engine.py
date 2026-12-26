@@ -35,6 +35,8 @@ from hungrezy_ml.service.schemas import (
 )
 
 DISTANCE_WEIGHT = 0.2
+TIME_WEIGHT = 0.15  # weight of hour-of-day relevance when the request gives an hour
+CHECKIN_POP_WEIGHT = 0.3  # share of visit popularity in the popularity signal
 MMR_POOL = 100
 
 
@@ -63,6 +65,14 @@ class RecommendationEngine:
         self._cuisines = [list(c) if c is not None else [] for c in items["cuisines"]]
         self._cuisine_sets = [{c.lower() for c in cs} for cs in self._cuisines]
         self._pop = normalize_scores(bundle.popularity.score(np.array([0]))[:1])[0]
+        ck = getattr(bundle, "checkins", None)
+        self._checkins = ck
+        if ck is not None and ck.n_checkins > 0:
+            # Ratings say how good a place is (by a vocal minority); check-ins say how many
+            # actually go. log1p because visit counts are heavy-tailed.
+            visits = normalize_scores(np.log1p(ck.popularity)[None, :])[0]
+            self._pop = (1 - CHECKIN_POP_WEIGHT) * self._pop + CHECKIN_POP_WEIGHT * visits
+        self._blocked = getattr(bundle, "blocked", None)
         self._prefs: dict[str, UserPreferences] = {}
         self._lock = threading.Lock()  # preference writes may come from concurrent requests
 
@@ -155,6 +165,8 @@ class RecommendationEngine:
             if pc is not None:  # explicit preferences refine the learned profile
                 scores = 0.8 * scores + 0.2 * normalize_scores(pc[None, :])[0]
             seen_row = b.train[uidx]
+            if self._blocked is not None:  # dismissed or unsaved: never show again
+                seen_row = seen_row + self._blocked[uidx]
             liked_cuisines |= {c for i in seen_row.indices for c in self._cuisines[i]}
         elif prefs is not None and (prefs.cuisines or prefs.liked_items):
             strategy = "preferences"
@@ -176,6 +188,9 @@ class RecommendationEngine:
 
         if dist is not None:
             scores = (1 - DISTANCE_WEIGHT) * scores + DISTANCE_WEIGHT * distance_relevance(dist)
+        if f.hour is not None and self._checkins is not None:
+            rel = self._checkins.hour_relevance(f.hour)
+            scores = (1 - TIME_WEIGHT) * scores + TIME_WEIGHT * rel
 
         pool = MMR_POOL if f.diversity > 0 else f.k
         idx, sc = top_k(scores[None, :], pool, exclude=seen_row, eligible=eligible)

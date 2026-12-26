@@ -17,9 +17,11 @@ import argparse
 import hashlib
 import json
 import logging
+import threading
+import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -34,7 +36,17 @@ from hungrezy_ml.data.filters import IdEncoder
 from hungrezy_ml.recsys.base import build_matrix, positive_feedback
 from hungrezy_ml.recsys.content import ContentBasedRecommender, cuisine_similarity, item_documents
 from hungrezy_ml.recsys.mf import ALSRecommender
-from hungrezy_ml.recsys.popularity import PopularityRecommender
+from hungrezy_ml.recsys.popularity import (
+    CheckinFeatures,
+    PopularityRecommender,
+    checkin_features,
+)
+from hungrezy_ml.recsys.signals import (
+    SignalConfig,
+    build_signal_matrices,
+    collect_events,
+    extend_encoder,
+)
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +81,9 @@ class ModelBundle:
     params: dict[str, Any] = field(default_factory=dict)
     metrics: dict[str, Any] = field(default_factory=dict)
     dataset_fingerprint: str | None = None
+    # Optional parts, added later: bundles saved before they existed load with None.
+    blocked: sp.csr_matrix | None = None  # pairs whose latest action was negative
+    checkins: CheckinFeatures | None = None
 
     @property
     def n_users(self) -> int:
@@ -93,6 +108,27 @@ class ModelBundle:
         }
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_last_stamp_us = 0
+_stamp_lock = threading.Lock()
+
+
+def new_version() -> str:
+    """A time-sortable, unique version name: v<UTC timestamp to the microsecond>-<random>.
+
+    latest_version() picks the lexicographically greatest name, so names must sort in
+    creation order. The wall clock alone does not guarantee that: on Windows it can tick
+    in steps of milliseconds, giving two quick builds the same timestamp. Within a process
+    the stamp is therefore forced to increase by at least 1 microsecond per call. The
+    random suffix keeps names from separate processes distinct.
+    """
+    global _last_stamp_us
+    with _stamp_lock:
+        _last_stamp_us = max(time.time_ns() // 1_000, _last_stamp_us + 1)
+        stamp = _EPOCH + timedelta(microseconds=_last_stamp_us)
+    return f"v{stamp:%Y%m%d%H%M%S%f}-{uuid.uuid4().hex[:6]}"
+
+
 def build_bundle(
     interactions: pd.DataFrame,
     restaurants: pd.DataFrame,
@@ -104,8 +140,19 @@ def build_bundle(
     metrics: dict[str, Any] | None = None,
     dataset_fingerprint: str | None = None,
     seed: int = 0,
+    als_reg: float = 0.1,
+    als_alpha: float = 10.0,
+    implicit_events: pd.DataFrame | None = None,
+    app_events: pd.DataFrame | None = None,
+    checkins: pd.DataFrame | None = None,
+    signal_config: SignalConfig | None = None,
 ) -> ModelBundle:
-    """Train the serving models on ALL interactions (model choice was made offline)."""
+    """Train the serving models on ALL interactions (model choice was made offline).
+
+    With `signal_config`, ALS learns from ratings, tips and app events combined (see
+    recsys/signals.py); without it, from positive ratings only. `checkins` adds visit
+    popularity and hour-of-day profiles.
+    """
     inter = interactions[interactions["business_id"].isin(restaurants["business_id"])]
     enc = IdEncoder.fit(inter)
     # The catalogue includes restaurants with no interactions yet: content and popularity
@@ -114,9 +161,18 @@ def build_bundle(
         sorted(set(enc.item_ids) | set(restaurants["business_id"])), name="business_id"
     )
     enc = IdEncoder(user_ids=enc.user_ids, item_ids=item_ids)
+    blocked = None
+    if signal_config is not None:
+        events = collect_events(inter, implicit_events, app_events)
+        # Everything is "before" a cutoff just after the newest event; decay counts from it.
+        cutoff = events["ts"].max() + pd.Timedelta(milliseconds=1)
+        enc = extend_encoder(enc, events, cutoff)
+        signals = build_signal_matrices(events, enc, cutoff=cutoff, config=signal_config)
+        als_input, blocked = signals.strength, signals.blocked
     tr = enc.transform(inter)
     explicit = build_matrix(tr, enc.n_users, enc.n_items)
-    positives = positive_feedback(explicit)
+    if signal_config is None:
+        als_input = positive_feedback(explicit)
 
     items = restaurants.set_index("business_id").loc[item_ids].reset_index()
     for c in ITEM_COLUMNS:
@@ -126,10 +182,19 @@ def build_bundle(
 
     popularity = PopularityRecommender("bayesian").fit(explicit)
     content = ContentBasedRecommender(item_documents(items)).fit(explicit)
-    als = ALSRecommender(factors=als_factors, iterations=als_iterations, seed=seed).fit(positives)
+    als = ALSRecommender(
+        factors=als_factors, iterations=als_iterations, reg=als_reg, alpha=als_alpha, seed=seed
+    ).fit(als_input)
+    params: dict[str, Any] = {
+        "als_factors": als_factors,
+        "als_iterations": als_iterations,
+        "als_reg": als_reg,
+        "als_alpha": als_alpha,
+        "seed": seed,
+        "signals": signal_config.as_dict() if signal_config else None,
+    }
     return ModelBundle(
-        # Time-sortable (latest_version relies on it) and unique even within one second.
-        version=version or f"v{datetime.now(UTC):%Y%m%d%H%M%S%f}-{uuid.uuid4().hex[:6]}",
+        version=version or new_version(),
         created_at=datetime.now(UTC).isoformat(timespec="seconds"),
         user_ids=list(enc.user_ids),
         items=items,
@@ -139,9 +204,11 @@ def build_bundle(
         als=als,
         cuisine_sim=cuisine_similarity(items, min_restaurants=1),
         weights=weights or dict(DEFAULT_WEIGHTS),
-        params={"als_factors": als_factors, "als_iterations": als_iterations, "seed": seed},
+        params=params,
         metrics=metrics or {},
         dataset_fingerprint=dataset_fingerprint,
+        blocked=blocked,
+        checkins=checkin_features(checkins, item_ids) if checkins is not None else None,
     )
 
 
@@ -195,13 +262,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--sample", type=int)
     p.add_argument("--version")
     p.add_argument("--factors", type=int, default=64)
+    p.add_argument(
+        "--signals", action="store_true", help="train ALS on ratings + tips + app events"
+    )
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     paths = get_paths().ensure()
-    cols = ["user_id", "business_id", "rating"]
-    inter = load_processed("interactions", sample=a.sample, paths=paths, columns=cols)
+    inter = load_processed("interactions", sample=a.sample, paths=paths)
     rest = load_processed("restaurants", sample=a.sample, paths=paths)
-    b = build_bundle(inter, rest, version=a.version, als_factors=a.factors)
+    extra: dict[str, Any] = {}
+    if a.signals:
+        from hungrezy_ml.data.app_events import load_app_events
+
+        extra["implicit_events"] = load_processed("implicit_events", sample=a.sample, paths=paths)
+        extra["app_events"] = load_app_events(paths)
+        extra["signal_config"] = SignalConfig()
+    try:
+        extra["checkins"] = load_processed("checkins", sample=a.sample, paths=paths)
+    except FileNotFoundError:
+        log.warning("checkins.parquet not found: no visit popularity or time-of-day profile")
+    b = build_bundle(inter, rest, version=a.version, als_factors=a.factors, **extra)
     out = save_bundle(b, paths.models)
     log.info("saved %s (%d users, %d items)", out, b.n_users, b.n_items)
     return 0

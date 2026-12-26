@@ -107,3 +107,48 @@ def test_sanity_gate_blocks_promotion(tmp_path):
     assert not paths.models.exists() or not any(paths.models.iterdir())
     saved = json.loads(next((paths.reports / "retrain").glob("*.json")).read_text())
     assert saved["promoted"] is False
+
+
+def _add_signals(paths, n_tips=200):
+    inter = pd.read_parquet(paths.data_processed / "interactions.parquet")
+    rng = np.random.default_rng(1)
+    pick = inter.sample(n_tips, random_state=1)
+    tips = pd.DataFrame(
+        {
+            "user_id": pick["user_id"].to_numpy(),
+            "business_id": pick["business_id"].to_numpy(),
+            "event_type": pd.Categorical(["tip"] * n_tips, categories=["tip"]),
+            "event_ts": (pick["first_ts"] - pd.Timedelta(minutes=1)).astype("datetime64[ms]"),
+            "source": pd.Categorical(["yelp"] * n_tips, categories=["yelp", "app"]),
+        }
+    )
+    tips.to_parquet(paths.data_processed / "implicit_events.parquet")
+    ck = pd.DataFrame(
+        {
+            "business_id": rng.choice(inter["business_id"].unique(), 300),
+            "checkin_ts": pd.Timestamp("2018-01-01")
+            + pd.to_timedelta(rng.integers(0, 2000, 300), unit="h"),
+        }
+    ).drop_duplicates()
+    ck["checkin_ts"] = ck["checkin_ts"].astype("datetime64[ms]")
+    ck.to_parquet(paths.data_processed / "checkins.parquet")
+
+
+def test_retrain_compares_ratings_against_all_signals(tmp_path):
+    paths = _world(tmp_path)
+    _add_signals(paths)
+    d = retrain(paths, k=5, grid=SMALL, iterations=5, min_eval_users=5, min_user=1, min_item=1)
+    inputs = {row["input"] for row in d["validation_grid"]}
+    assert inputs == {"ratings", "signals"}
+    assert d["signals_available"]["tip"] > 0
+    assert d["challenger"]["config"]["input"] in inputs
+    b = load_bundle(latest_version(paths.models))
+    assert b.checkins is not None and b.checkins.n_checkins > 0
+    assert (b.params["signals"] is not None) == (d["challenger"]["config"]["input"] == "signals")
+
+
+def test_retrain_without_extra_signals_only_tries_ratings(tmp_path):
+    paths = _world(tmp_path)
+    d = retrain(paths, k=5, grid=SMALL, iterations=5, min_eval_users=5, min_user=1, min_item=1)
+    assert {row["input"] for row in d["validation_grid"]} == {"ratings"}
+    assert load_bundle(latest_version(paths.models)).checkins is None

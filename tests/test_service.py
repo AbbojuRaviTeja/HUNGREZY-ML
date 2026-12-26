@@ -288,3 +288,64 @@ def test_default_versions_are_unique_and_time_sorted():
     a = build_bundle(inter, rest, als_factors=2, als_iterations=1).version
     b = build_bundle(inter, rest, als_factors=2, als_iterations=1).version
     assert a != b and sorted([b, a]) == [a, b]
+
+
+def test_versions_stay_ordered_even_within_one_clock_tick():
+    # Regression: Windows clocks tick in steps of milliseconds; names must still sort.
+    from hungrezy_ml.service.bundle import new_version
+
+    names = [new_version() for _ in range(5_000)]
+    assert names == sorted(names) and len(set(names)) == len(names)
+
+
+def test_dismissed_restaurants_are_never_recommended_to_known_users():
+    from hungrezy_ml.recsys.signals import SignalConfig
+
+    inter, rest = synthetic_data()
+    inter = inter.assign(last_ts=pd.Timestamp("2019-01-01"))
+    base = RecommendationEngine(build_bundle(inter, rest, als_factors=4, version="vbase"))
+    f = RecommendationFilters(k=5)
+    _, top = base.recommend("u0", f)
+    target = top[0].business_id
+    app = pd.DataFrame(
+        {
+            "user_id": ["u0"],
+            "business_id": [target],
+            "event_type": ["dismiss"],
+            "event_ts": [pd.Timestamp("2019-02-01")],
+        }
+    )
+    b = build_bundle(
+        inter, rest, als_factors=4, version="vsig", app_events=app, signal_config=SignalConfig()
+    )
+    uidx = b.user_ids.index("u0")
+    tidx = b.items["business_id"].tolist().index(target)
+    assert b.blocked is not None and b.blocked[uidx, tidx] == 1
+    # 1-2 star ratings are blocked too (and already excluded as seen).
+    low = inter[inter["rating"] <= 2]
+    assert b.blocked.nnz == len(low) + 1
+    _, recs = RecommendationEngine(b).recommend("u0", f)
+    assert target not in [r.business_id for r in recs]
+
+
+def test_hour_of_day_moves_places_busy_at_that_hour_up():
+    inter, rest = synthetic_data()
+    ids = rest["business_id"].tolist()
+    night, morning = ids[0], ids[1]
+    ck = pd.DataFrame(
+        {
+            "business_id": [night] * 50 + [morning] * 50,
+            "checkin_ts": pd.to_datetime(["2019-01-01 22:00"] * 50 + ["2019-01-01 08:00"] * 50),
+        }
+    )
+    eng = RecommendationEngine(build_bundle(inter, rest, als_factors=4, checkins=ck))
+
+    def rank(hour):
+        _, recs = eng.recommend("nobody", RecommendationFilters(k=len(ids), hour=hour))
+        order = [r.business_id for r in recs]
+        return order.index(night), order.index(morning)
+
+    n22, m22 = rank(22)
+    n8, m8 = rank(8)
+    # Each place climbs at its own busy hour (time is one signal of several, 15%)
+    assert n22 < n8 and m8 < m22

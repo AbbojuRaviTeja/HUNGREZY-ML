@@ -3,7 +3,10 @@
     uv run python -m hungrezy_ml.pipeline.retrain [--sample N] [--tolerance 0.0]
 
 1. Chronological split of the latest processed interactions (train / val / test).
-2. Challenger: grid-search ALS hyperparameters on VALIDATION only.
+2. Challenger: grid-search ALS hyperparameters on VALIDATION only, for each input
+   variant: "ratings" (positive ratings only) and, when tips or app events exist,
+   "signals" (ratings + tips + app events, see recsys/signals.py). The data decides
+   whether the extra signals help; they are not assumed to.
 3. Champion: the hyperparameters of the bundle currently in production (if any).
 4. Both configurations are retrained on the SAME train split and scored on the SAME test
    window with the same protocol. Comparing against the champion's old stored score would
@@ -25,19 +28,29 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
+import scipy.sparse as sp
+
 from hungrezy_ml.config import ProjectPaths, get_paths
+from hungrezy_ml.data.app_events import load_app_events
 from hungrezy_ml.data.filters import IdEncoder
 from hungrezy_ml.data.pipeline import load_processed
 from hungrezy_ml.evaluation.evaluate import evaluate_model, grid_search
 from hungrezy_ml.evaluation.splits import filter_train, partition_by_coldness, temporal_split
 from hungrezy_ml.recsys.base import build_matrix, positive_feedback
 from hungrezy_ml.recsys.mf import ALSRecommender
+from hungrezy_ml.recsys.signals import (
+    SignalConfig,
+    build_signal_matrices,
+    collect_events,
+    extend_encoder,
+)
 from hungrezy_ml.service.bundle import build_bundle, latest_version, save_bundle
 
 log = logging.getLogger(__name__)
 
 DEFAULT_GRID = {"factors": [32, 64], "reg": [0.05, 0.1], "alpha": [5.0, 10.0]}
-DEFAULT_CONFIG = {"factors": 64, "reg": 0.1, "alpha": 10.0}
+DEFAULT_CONFIG = {"factors": 64, "reg": 0.1, "alpha": 10.0, "input": "ratings"}
 
 
 def _current_config(models_dir: Path) -> dict[str, Any] | None:
@@ -47,9 +60,10 @@ def _current_config(models_dir: Path) -> dict[str, Any] | None:
         return None
     p = meta.get("params", {})
     return {
-        "factors": p.get("als_factors", DEFAULT_CONFIG["factors"]),
-        "reg": p.get("als_reg", DEFAULT_CONFIG["reg"]),
-        "alpha": p.get("als_alpha", DEFAULT_CONFIG["alpha"]),
+        "factors": int(p.get("als_factors", DEFAULT_CONFIG["factors"])),
+        "reg": float(p.get("als_reg", DEFAULT_CONFIG["reg"])),
+        "alpha": float(p.get("als_alpha", DEFAULT_CONFIG["alpha"])),
+        "input": "signals" if p.get("signals") else "ratings",
     }
 
 
@@ -64,6 +78,14 @@ def _sane(m: dict[str, Any], k: int, min_users: int) -> list[str]:
     return problems
 
 
+def _optional(name: str, sample: int | None, paths: ProjectPaths) -> pd.DataFrame | None:
+    try:
+        df = load_processed(name, sample=sample, paths=paths)
+    except FileNotFoundError:
+        return None
+    return df if len(df) else None
+
+
 def retrain(
     paths: ProjectPaths,
     *,
@@ -75,14 +97,29 @@ def retrain(
     min_eval_users: int = 20,
     min_user: int = 3,
     min_item: int = 3,
+    signal_config: SignalConfig | None = None,
 ) -> dict[str, Any]:
     inter = load_processed("interactions", sample=sample, paths=paths)
     restaurants = load_processed("restaurants", sample=sample, paths=paths)
+    implicit = _optional("implicit_events", sample, paths)
+    checkins = _optional("checkins", sample, paths)
+    app = load_app_events(paths)
+    app = app if len(app) else None
+    signal_config = signal_config or SignalConfig()
+
     split = temporal_split(inter)
     train_df = filter_train(split.train, min_user=min_user, min_item=min_item)
-    enc = IdEncoder.fit(train_df)
-    train = positive_feedback(build_matrix(enc.transform(train_df), enc.n_users, enc.n_items))
-    seen = build_matrix(enc.transform(train_df), enc.n_users, enc.n_items)
+    # Tips and app events before t1 may add users (rows) but never items or eval users.
+    events = collect_events(train_df, implicit, app)
+    enc = extend_encoder(IdEncoder.fit(train_df), events, split.t1)
+    explicit = build_matrix(enc.transform(train_df), enc.n_users, enc.n_items)
+    signals = build_signal_matrices(events, enc, cutoff=split.t1, config=signal_config)
+
+    inputs: dict[str, sp.csr_matrix] = {"ratings": positive_feedback(explicit)}
+    if any(not kind.startswith("rating_") for kind in signals.by_kind):
+        inputs["signals"] = signals.strength
+    # Same exclusion for every variant (fair comparison): already rated, or blocked.
+    seen = ((explicit + signals.blocked) > 0).astype("float64").tocsr()
 
     def relevant(target):
         warm = partition_by_coldness(target, train_df).warm
@@ -93,12 +130,24 @@ def retrain(
     def make(**cfg):
         return ALSRecommender(iterations=iterations, **cfg)
 
-    best, table = grid_search(make, grid or DEFAULT_GRID, train, val_rel, seen=seen, k=k)
-    challenger_cfg = {key: (int(v) if key == "factors" else float(v)) for key, v in best.items()}
+    tables, best_by_input = [], {}
+    for name, matrix in inputs.items():
+        best, table = grid_search(make, grid or DEFAULT_GRID, matrix, val_rel, seen=seen, k=k)
+        best_by_input[name] = (float(table.iloc[0][f"ndcg@{k}"]), best)
+        tables.append(table.assign(input=name))
+    chosen = max(best_by_input, key=lambda n: (best_by_input[n][0], n == "ratings"))
+    challenger_cfg = {
+        key: (int(v) if key == "factors" else float(v))
+        for key, v in best_by_input[chosen][1].items()
+    } | {"input": chosen}
     champion_cfg = _current_config(paths.models)
+    if champion_cfg and champion_cfg["input"] not in inputs:
+        champion_cfg = champion_cfg | {"input": "ratings"}  # its signals no longer exist
 
     def score(cfg):
-        s, _ = evaluate_model(make(**cfg).fit(train), test_rel, seen=seen, ks=(k,))
+        params = {key: v for key, v in cfg.items() if key != "input"}
+        model = make(**params).fit(inputs[cfg["input"]])
+        s, _ = evaluate_model(model, test_rel, seen=seen, ks=(k,))
         return {key: v for key, v in s.items() if key != "model"}
 
     challenger = score(challenger_cfg)
@@ -112,25 +161,30 @@ def retrain(
         "split": split.summary(),
         "k": k,
         "tolerance": tolerance,
+        "signals_available": signals.by_kind,
+        "signal_config": signal_config.as_dict(),
         "challenger": {"config": challenger_cfg, "test": challenger},
         "champion": {"config": champion_cfg, "test": champion} if champion_cfg else None,
-        "validation_grid": table.to_dict("records"),
+        "validation_grid": pd.concat(tables, ignore_index=True).to_dict("records"),
         "sanity_problems": problems,
         "promoted": promote,
         "new_version": None,
     }
     if promote:
+        use_signals = challenger_cfg["input"] == "signals"
         bundle = build_bundle(
             inter,
             restaurants,
             als_factors=challenger_cfg["factors"],
             als_iterations=iterations,
+            als_reg=challenger_cfg["reg"],
+            als_alpha=challenger_cfg["alpha"],
+            implicit_events=implicit if use_signals else None,
+            app_events=app if use_signals else None,
+            signal_config=signal_config if use_signals else None,
+            checkins=checkins,
             metrics={"offline_test": challenger, "split": split.summary()},
         )
-        bundle.als.reg, bundle.als.alpha = challenger_cfg["reg"], challenger_cfg["alpha"]
-        bundle.params |= {"als_reg": challenger_cfg["reg"], "als_alpha": challenger_cfg["alpha"]}
-        # Refit ALS with the winning reg/alpha on all data (build_bundle used defaults).
-        bundle.als.fit(positive_feedback(bundle.train))
         decision["new_version"] = save_bundle(bundle, paths.models).name
 
     out = paths.reports / "retrain"
