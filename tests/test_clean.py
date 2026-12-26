@@ -17,6 +17,7 @@ from hungrezy_ml.data.clean import (
     parse_categories,
 )
 from hungrezy_ml.data.filters import IdEncoder, k_core
+from hungrezy_ml.data.implicit import assign_keys
 from hungrezy_ml.data.ingest import convert_entity
 from hungrezy_ml.data.pipeline import load_processed, run_pipeline
 from hungrezy_ml.data.validation import referential_integrity, validate
@@ -104,7 +105,7 @@ def test_clean_businesses_features():
     row = out.iloc[0]
     assert row["cuisines"] == ["Pizza"]  # "Restaurants" is not a cuisine
     assert row["wifi"] == "free"
-    validate("restaurants", out)
+    validate("restaurants", assign_keys(out, "business_id", "restaurant_key"))
 
 
 # ---------------------------------------------------------------- reviews & interactions
@@ -189,9 +190,9 @@ def test_clean_users():
     df["yelping_since"] = pd.to_datetime(df["yelping_since"]).astype("datetime64[ms]")
     out, rep = clean_users(df, {"u0", "u1"})
     assert rep.dropped["duplicate_user_id"] == 1
-    assert rep.dropped["no_kept_reviews"] == 1
+    assert rep.dropped["no_kept_activity"] == 1
     assert out.set_index("user_id").loc["u0", "n_elite_years"] == 2
-    validate("users", out)
+    validate("users", assign_keys(out, "user_id", "user_key"))
 
 
 def test_referential_integrity_reports_orphans():
@@ -269,6 +270,10 @@ def test_pipeline_end_to_end(tmp_path):
     assert len(inter) == report["rows"]["interactions"]
     assert set(inter["business_id"]) <= {f"b{i}" for i in range(5)}
     assert (paths.data_processed / "cleaning_report.json").is_file()
+    # No tip or check-in files were ingested: recorded, and empty tables written.
+    assert report["missing_sources"] == ["tip", "checkin"]
+    assert report["rows"]["tips"] == report["rows"]["checkins"] == 0
+    assert load_processed("implicit_events", paths=paths).empty
 
 
 def test_load_processed_missing(tmp_path):

@@ -238,7 +238,7 @@ def clean_users(
     rep = CleaningReport("users", rows_in=len(df))
     df = rep.drop(df, df["user_id"].isna(), "null_user_id")
     df = rep.drop(df, df["user_id"].duplicated(keep="first"), "duplicate_user_id")
-    df = rep.drop(df, ~df["user_id"].isin(active_user_ids), "no_kept_reviews")
+    df = rep.drop(df, ~df["user_id"].isin(active_user_ids), "no_kept_activity")
     elite = df["elite"].fillna("").astype(str)
     out = pd.DataFrame(
         {
