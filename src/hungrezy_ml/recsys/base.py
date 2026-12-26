@@ -128,11 +128,20 @@ class Recommender(ABC):
         *,
         exclude_seen: bool = True,
         eligible: np.ndarray | None = None,
+        seen: sp.csr_matrix | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
+        """Top-k for each user.
+
+        seen: full U x I matrix of ALL the user's interactions, used for exclusion. Pass it
+        when the model was trained on a filtered matrix (e.g. positives only), so places
+        the user already rated badly are not recommended back to them.
+        """
         self._check_fitted()
         users = self._check_users(users)
         scores = self.score(users)
-        exclude = self.train_[users] if exclude_seen else None
+        exclude = None
+        if exclude_seen:
+            exclude = (seen if seen is not None else self.train_)[users]
         return top_k(scores, k, exclude=exclude, eligible=eligible)
 
 
@@ -143,3 +152,15 @@ def user_means(train: sp.csr_matrix, default: float | None = None) -> np.ndarray
     g = default if default is not None else (train.data.mean() if train.nnz else 0.0)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(counts > 0, sums / np.maximum(counts, 1), g).astype(np.float64)
+
+
+def positive_feedback(train: sp.csr_matrix, threshold: float = 4.0) -> sp.csr_matrix:
+    """Explicit ratings -> implicit positives: keep r_ui >= threshold as 1, drop the rest.
+
+    Implicit models (binary KNN, ALS, BPR) treat every stored entry as a positive signal,
+    so a 1-star review must not be passed to them as if it were a "like".
+    """
+    m = train.tocsr(copy=True).astype(np.float32)
+    m.data = (m.data >= threshold).astype(np.float32)
+    m.eliminate_zeros()
+    return m
