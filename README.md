@@ -51,6 +51,38 @@ null rates, density, activity distributions). Every table passes a Pandera contr
 cross-table referential-integrity checks before anything is written.
 See [docs/data_dictionary.md](docs/data_dictionary.md) for every column and transformation.
 
+## Models, retraining and the service
+
+```bash
+uv run python -m hungrezy_ml.evaluation.run                 # offline comparison of all models
+uv run python -m hungrezy_ml.nlp.sentiment                  # review aspect sentiment (optional)
+uv run python -m hungrezy_ml.service.bundle --signals       # train and save a serving bundle
+uv run python -m hungrezy_ml.pipeline.retrain               # retrain + promotion gate
+uv run uvicorn hungrezy_ml.service.app:app --port 8000      # serve (Swagger at /docs)
+```
+
+App activity from the backend (`npm run export:interactions` in HUNGREZY-B) is imported with
+`uv run python -m hungrezy_ml.data.app_events <export.jsonl>`. It is appended to
+`processed/app_events.parquet` and deduplicated on the event id.
+
+Retraining tunes ALS on the validation window. It tries both "positive ratings only" and
+"ratings + tips + app events" (see `recsys/signals.py`) and keeps whichever ranks better.
+It then retrains the current production config on the same split and promotes the new model
+only if its test NDCG@k is not worse beyond the tolerance and the sanity checks pass. Every
+decision is logged to `reports/retrain/`.
+
+Service endpoints:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/recommendations` | Recommendations for a backend profile (HUNGREZY-B contract) |
+| `GET /v1/restaurants/{id}/similar` | Similar restaurants (contract) |
+| `POST /v1/restaurants/{id}/explanation` | Why a restaurant suits a backend profile |
+| `GET /users/{id}/recommendations` | Recommendations for a known user; `lat`/`lon`, `hour`, `diversity` filters |
+| `GET /users/{id}/recommendations/{bid}/explanation` | Exact "because you liked X" contributions plus other reasons |
+| `GET /search?q=` | Free-text semantic search (LSA) |
+| `GET /metrics` | Prometheus metrics |
+
 ## Common commands
 
 ```bash
@@ -73,9 +105,21 @@ models/            trained model artifacts (not committed)
 reports/figures/   generated plots
 ```
 
-## Phase status
+## Status
 
-| Phase | Status |
+"Tested" means covered by automated tests on synthetic data. **Nothing has been run on
+the real Yelp data yet**, so there are no real accuracy numbers.
+
+| Area | Status |
 |---|---|
-| 1. Python and ML environment | In progress |
-| 2–9 | Not started |
+| Environment, ingest, cleaning, validation, data dictionary | Tested |
+| EDA report | Tested; not yet run on real data |
+| Baselines, content-based, KNN, matrix factorisation, ALS, BPR | Tested |
+| Hybrid, learning to rank, location and diversity re-ranking | Tested |
+| Offline evaluation (temporal splits, ranking metrics, bootstrap) | Tested |
+| FastAPI service, model bundles, Docker image, CI | Tested; CI green |
+| Prometheus metrics, gated retraining | Tested |
+| Tips, check-ins and app events as model signals | Tested |
+| Review aspect sentiment, semantic search, explanations | Tested; no PyTorch models yet |
+| Sentence-transformer embeddings | Not started (needs PyTorch, about 2-3 GB) |
+| Real-data results | Blocked until the Yelp files are in `$HUNGREZY_DATA_DIR/raw/` |
