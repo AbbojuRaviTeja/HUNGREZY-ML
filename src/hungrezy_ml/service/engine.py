@@ -1,0 +1,267 @@
+"""Inference engine: turns a request into ranked restaurants. No HTTP code here, so it can
+be tested directly and reused by batch jobs.
+
+Strategy per request (switching hybrid):
+  * personalized: a user known to the trained model. Weighted blend of ALS, content
+    profile and Bayesian popularity (min-max normalised per request).
+  * preferences: unknown to the model but has onboarding preferences or liked places.
+    Content profile from preference tokens, plus an ALS fold-in from the liked places.
+  * popular: nothing known. Bayesian weighted rating (location-aware if a location is given).
+
+Hard filters (eligibility) are applied before ranking, so an ineligible restaurant can
+never appear: closed (unless include_closed), outside the radius, above max_price, not in
+the requested cuisines, explicitly excluded, or already visited.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+
+import numpy as np
+import scipy.sparse as sp
+
+from hungrezy_ml.recsys.base import top_k
+from hungrezy_ml.recsys.content import preference_tokens
+from hungrezy_ml.recsys.context import distance_relevance, haversine_km, mmr_rerank
+from hungrezy_ml.recsys.hybrid import normalize_scores
+from hungrezy_ml.service.bundle import ModelBundle
+from hungrezy_ml.service.schemas import (
+    PreferenceAck,
+    PreferenceUpdate,
+    RecommendationFilters,
+    RecommendedRestaurant,
+)
+
+DISTANCE_WEIGHT = 0.2
+MMR_POOL = 100
+
+
+class UnknownRestaurantError(KeyError):
+    pass
+
+
+@dataclass
+class UserPreferences:
+    cuisines: list[str] = field(default_factory=list)
+    price_range: int | None = None
+    liked_items: list[int] = field(default_factory=list)
+
+
+class RecommendationEngine:
+    def __init__(self, bundle: ModelBundle) -> None:
+        self.bundle = bundle
+        self.user_index = {u: i for i, u in enumerate(bundle.user_ids)}
+        self.item_index = {b: i for i, b in enumerate(bundle.items["business_id"])}
+        items = bundle.items
+        self._lat = items["latitude"].to_numpy(dtype=np.float64)
+        self._lon = items["longitude"].to_numpy(dtype=np.float64)
+        price = items["price_range"].astype("Float64")
+        self._price = price.to_numpy(dtype=np.float64, na_value=np.nan)
+        self._open = items["is_open"].fillna(0).to_numpy() == 1
+        self._cuisines = [list(c) if c is not None else [] for c in items["cuisines"]]
+        self._cuisine_sets = [{c.lower() for c in cs} for cs in self._cuisines]
+        self._pop = normalize_scores(bundle.popularity.score(np.array([0]))[:1])[0]
+        self._prefs: dict[str, UserPreferences] = {}
+        self._lock = threading.Lock()  # preference writes may come from concurrent requests
+
+    # ------------------------------------------------------------------ helpers
+
+    @property
+    def version(self) -> str:
+        return self.bundle.version
+
+    def _eligible(self, f: RecommendationFilters) -> tuple[np.ndarray, np.ndarray | None]:
+        mask = np.ones(self.bundle.n_items, dtype=bool) if f.include_closed else self._open.copy()
+        dist = None
+        if f.location is not None:
+            dist = haversine_km(f.location.latitude, f.location.longitude, self._lat, self._lon)
+            mask &= dist <= f.location.radius_km
+        if f.max_price is not None:
+            mask &= ~(self._price > f.max_price)  # unknown price is allowed through
+        if f.cuisines:
+            wanted = {c.lower() for c in f.cuisines}
+            mask &= np.array([bool(s & wanted) for s in self._cuisine_sets])
+        for b in f.exclude_business_ids:
+            i = self.item_index.get(b)
+            if i is not None:
+                mask[i] = False
+        return mask, dist
+
+    def _content_scores_from_prefs(self, p: UserPreferences) -> np.ndarray | None:
+        toks = preference_tokens(p.cuisines, p.price_range)
+        if p.liked_items:
+            docs = self.bundle.content.item_docs
+            toks += [t for i in p.liked_items for t in docs[i]]
+        if not toks:
+            return None
+        prof = self.bundle.content.profile_from_tokens(toks)
+        if prof.nnz == 0:
+            return None
+        return self.bundle.content.score_profiles(prof)[0]
+
+    def _reasons(self, item: int, strategy: str, liked_cuisines: set[str]) -> list[str]:
+        shared = sorted(set(self._cuisines[item]) & liked_cuisines)
+        if shared:
+            return [f"Matches your interest in {', '.join(shared[:2])}"]
+        if strategy == "personalized":
+            return ["Liked by people with similar taste"]
+        return ["Highly rated"]
+
+    def _to_items(self, idx, scores, dist, strategy, liked_cuisines) -> list[RecommendedRestaurant]:
+        rows = self.bundle.items
+        out = []
+        for i, s in zip(idx, scores, strict=True):
+            if i < 0:
+                continue
+            r = rows.iloc[int(i)]
+            price = r["price_range"]
+            out.append(
+                RecommendedRestaurant(
+                    business_id=str(r["business_id"]),
+                    name=r["name"],
+                    city=r["city"],
+                    score=round(float(s), 6),
+                    cuisines=self._cuisines[int(i)],
+                    price_range=None if price is None or np.isnan(price) else int(price),
+                    stars=None if r["stars"] is None else float(r["stars"]),
+                    distance_km=None if dist is None else round(float(dist[int(i)]), 3),
+                    reasons=self._reasons(int(i), strategy, liked_cuisines),
+                )
+            )
+        return out
+
+    # ------------------------------------------------------------------ public API
+
+    def recommend(self, user_id: str, f: RecommendationFilters):
+        b = self.bundle
+        eligible, dist = self._eligible(f)
+        seen_row = sp.csr_matrix((1, b.n_items))
+        uidx = self.user_index.get(user_id)
+        prefs = self._prefs.get(user_id)
+        liked_cuisines: set[str] = set(prefs.cuisines) if prefs else set()
+
+        if uidx is not None:
+            strategy = "personalized"
+            u = np.array([uidx])
+            w = b.weights
+            scores = (
+                w["als"] * normalize_scores(b.als.score(u))[0]
+                + w["content"] * normalize_scores(b.content.score(u))[0]
+                + w["popularity"] * self._pop
+            )
+            pc = self._content_scores_from_prefs(prefs) if prefs else None
+            if pc is not None:  # explicit preferences refine the learned profile
+                scores = 0.8 * scores + 0.2 * normalize_scores(pc[None, :])[0]
+            seen_row = b.train[uidx]
+            liked_cuisines |= {c for i in seen_row.indices for c in self._cuisines[i]}
+        elif prefs is not None and (prefs.cuisines or prefs.liked_items):
+            strategy = "preferences"
+            parts = [0.3 * self._pop]
+            pc = self._content_scores_from_prefs(prefs)
+            if pc is not None:
+                parts.append(0.5 * normalize_scores(pc[None, :])[0])
+            if prefs.liked_items:
+                x = b.als.fold_in(np.array(prefs.liked_items))
+                parts.append(0.2 * normalize_scores((x @ b.als.item_factors_.T)[None, :])[0])
+                liked = prefs.liked_items
+                seen_row = sp.csr_matrix(
+                    (np.ones(len(liked)), ([0] * len(liked), liked)), shape=(1, b.n_items)
+                )
+            scores = np.sum(parts, axis=0)
+        else:
+            strategy = "popular"
+            scores = self._pop.copy()
+
+        if dist is not None:
+            scores = (1 - DISTANCE_WEIGHT) * scores + DISTANCE_WEIGHT * distance_relevance(dist)
+
+        pool = MMR_POOL if f.diversity > 0 else f.k
+        idx, sc = top_k(scores[None, :], pool, exclude=seen_row, eligible=eligible)
+        idx, sc = idx[0], sc[0]
+        if f.diversity > 0:
+            valid = idx >= 0
+            order = mmr_rerank(idx[valid], sc[valid], self._cuisine_sets, f.k, lam=1 - f.diversity)
+            lookup = dict(zip(idx[valid].tolist(), sc[valid].tolist(), strict=True))
+            idx, sc = order, np.array([lookup[i] for i in order])
+        idx, sc = idx[: f.k], sc[: f.k]
+        return strategy, self._to_items(idx, sc, dist, strategy, liked_cuisines)
+
+    def recommend_batch(self, user_ids: list[str], k: int) -> dict[str, list[str]]:
+        """Batch inference for known users in one matrix pass (e.g. nightly cache warm-up)."""
+        b = self.bundle
+        known = [(u, self.user_index[u]) for u in user_ids if u in self.user_index]
+        out: dict[str, list[str]] = {}
+        if known:
+            idx = np.array([i for _, i in known])
+            w = b.weights
+            scores = (
+                w["als"] * normalize_scores(b.als.score(idx))
+                + w["content"] * normalize_scores(b.content.score(idx))
+                + w["popularity"] * self._pop[None, :]
+            )
+            items, _ = top_k(scores, k, exclude=b.train[idx], eligible=self._open)
+            ids = b.items["business_id"].to_numpy()
+            for (u, _), row in zip(known, items, strict=True):
+                out[u] = [str(ids[i]) for i in row if i >= 0]
+        cold = [u for u in user_ids if u not in out]
+        if cold:
+            top, _ = top_k(self._pop[None, :], k, eligible=self._open)
+            fallback = [str(b.items["business_id"].iloc[i]) for i in top[0] if i >= 0]
+            for u in cold:
+                out[u] = fallback
+        return out
+
+    def similar_restaurants(self, business_id: str, k: int, include_closed: bool = False):
+        i = self.item_index.get(business_id)
+        if i is None:
+            raise UnknownRestaurantError(business_id)
+        b = self.bundle
+        content = b.content.score_profiles(b.content.item_vectors_[i])
+        q = b.als.item_factors_
+        norms = np.linalg.norm(q, axis=1)
+        norms[norms == 0] = 1.0
+        als = ((q @ q[i]) / (norms * norms[i]))[None, :]
+        cf_weight = 0.5 if np.linalg.norm(q[i]) > 0 else 0.0  # unseen item: content only
+        scores = (1 - cf_weight) * normalize_scores(content) + cf_weight * normalize_scores(als)
+        excl = sp.csr_matrix(([1.0], ([0], [i])), shape=(1, b.n_items))
+        eligible = None if include_closed else self._open
+        idx, sc = top_k(scores, k, exclude=excl, eligible=eligible)
+        return self._to_items(idx[0], sc[0], None, "similar", set(self._cuisines[i]))
+
+    def cuisine_restaurants(self, cuisine: str, f: RecommendationFilters):
+        f = f.model_copy(update={"cuisines": [cuisine]})
+        eligible, dist = self._eligible(f)
+        scores = self._pop.copy()
+        if dist is not None:
+            scores = (1 - DISTANCE_WEIGHT) * scores + DISTANCE_WEIGHT * distance_relevance(dist)
+        idx, sc = top_k(scores[None, :], f.k, eligible=eligible)
+        return self._to_items(idx[0], sc[0], dist, "popular", {cuisine})
+
+    def similar_cuisines(self, cuisine: str, k: int) -> list[tuple[str, float]]:
+        sim = self.bundle.cuisine_sim
+        match = {c.lower(): c for c in sim.index}.get(cuisine.lower())
+        if match is None:
+            raise KeyError(cuisine)
+        row = sim.loc[match].drop(match)
+        row = row[row > 0].sort_values(ascending=False).head(k)
+        return [(str(c), float(v)) for c, v in row.items()]
+
+    def update_preferences(self, user_id: str, upd: PreferenceUpdate) -> PreferenceAck:
+        known, unknown = [], []
+        for bid in upd.liked_business_ids:
+            (known if bid in self.item_index else unknown).append(bid)
+        prefs = UserPreferences(
+            cuisines=upd.cuisines,
+            price_range=upd.price_range,
+            liked_items=sorted({self.item_index[b] for b in known}),
+        )
+        with self._lock:
+            self._prefs[user_id] = prefs
+        return PreferenceAck(
+            user_id=user_id,
+            cuisines=prefs.cuisines,
+            price_range=prefs.price_range,
+            liked_business_ids=known,
+            unknown_business_ids=unknown,
+        )

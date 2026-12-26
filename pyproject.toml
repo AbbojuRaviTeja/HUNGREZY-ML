@@ -16,6 +16,9 @@ dependencies = [
     "pandera>=0.22",
     "lightgbm>=4.5",
     "implicit>=0.7",
+    "fastapi>=0.115",
+    "uvicorn>=0.32",
+    "joblib>=1.4",
 ]
 
 [dependency-groups]
@@ -24,6 +27,7 @@ dev = [
     "pytest-cov>=6.0",
     "ruff>=0.8",
     "pre-commit>=4.0",
+    "httpx>=0.28",
 ]
 notebooks = [
     "jupyterlab>=4.3",

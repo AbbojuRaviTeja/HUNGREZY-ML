@@ -1,0 +1,212 @@
+"""Versioned model bundles: everything the service needs, saved and loaded as one unit.
+
+Layout:  models/<version>/bundle.joblib + models/<version>/metadata.json
+metadata.json holds the version, creation time, dataset fingerprint, model parameters,
+offline metrics and the bundle's sha256. `load_bundle` checks the hash BEFORE unpickling:
+a corrupted or swapped file fails loudly instead of serving wrong recommendations.
+
+Security: joblib/pickle can run code when loading. Only load bundles this pipeline built
+(the hash check guards against accidental corruption, not against a malicious author).
+
+Build:  uv run python -m hungrezy_ml.service.bundle [--sample N] [--version v1]
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+from hungrezy_ml import __version__
+from hungrezy_ml.config import get_paths
+from hungrezy_ml.data.filters import IdEncoder
+from hungrezy_ml.recsys.base import build_matrix, positive_feedback
+from hungrezy_ml.recsys.content import ContentBasedRecommender, cuisine_similarity, item_documents
+from hungrezy_ml.recsys.mf import ALSRecommender
+from hungrezy_ml.recsys.popularity import PopularityRecommender
+
+log = logging.getLogger(__name__)
+
+ITEM_COLUMNS = [
+    "business_id",
+    "name",
+    "city",
+    "state",
+    "latitude",
+    "longitude",
+    "stars",
+    "review_count",
+    "is_open",
+    "price_range",
+    "cuisines",
+]
+DEFAULT_WEIGHTS = {"als": 0.5, "content": 0.3, "popularity": 0.2}
+
+
+@dataclass
+class ModelBundle:
+    version: str
+    created_at: str
+    user_ids: list[str]
+    items: pd.DataFrame  # one row per item, in matrix column order
+    train: sp.csr_matrix  # explicit U x I (used to exclude already-visited places)
+    popularity: PopularityRecommender
+    content: ContentBasedRecommender
+    als: ALSRecommender
+    cuisine_sim: pd.DataFrame
+    weights: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_WEIGHTS))
+    params: dict[str, Any] = field(default_factory=dict)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    dataset_fingerprint: str | None = None
+
+    @property
+    def n_users(self) -> int:
+        return len(self.user_ids)
+
+    @property
+    def n_items(self) -> int:
+        return len(self.items)
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "created_at": self.created_at,
+            "package_version": __version__,
+            "n_users": self.n_users,
+            "n_items": self.n_items,
+            "n_interactions": int(self.train.nnz),
+            "weights": self.weights,
+            "params": self.params,
+            "metrics": self.metrics,
+            "dataset_fingerprint": self.dataset_fingerprint,
+        }
+
+
+def build_bundle(
+    interactions: pd.DataFrame,
+    restaurants: pd.DataFrame,
+    *,
+    version: str | None = None,
+    als_factors: int = 64,
+    als_iterations: int = 15,
+    weights: dict[str, float] | None = None,
+    metrics: dict[str, Any] | None = None,
+    dataset_fingerprint: str | None = None,
+    seed: int = 0,
+) -> ModelBundle:
+    """Train the serving models on ALL interactions (model choice was made offline)."""
+    inter = interactions[interactions["business_id"].isin(restaurants["business_id"])]
+    enc = IdEncoder.fit(inter)
+    # The catalogue includes restaurants with no interactions yet: content and popularity
+    # can still recommend them (item cold start), CF scores them as 0.
+    item_ids = pd.Index(
+        sorted(set(enc.item_ids) | set(restaurants["business_id"])), name="business_id"
+    )
+    enc = IdEncoder(user_ids=enc.user_ids, item_ids=item_ids)
+    tr = enc.transform(inter)
+    explicit = build_matrix(tr, enc.n_users, enc.n_items)
+    positives = positive_feedback(explicit)
+
+    items = restaurants.set_index("business_id").loc[item_ids].reset_index()
+    for c in ITEM_COLUMNS:
+        if c not in items:
+            items[c] = None
+    items = items[ITEM_COLUMNS].reset_index(drop=True)
+
+    popularity = PopularityRecommender("bayesian").fit(explicit)
+    content = ContentBasedRecommender(item_documents(items)).fit(explicit)
+    als = ALSRecommender(factors=als_factors, iterations=als_iterations, seed=seed).fit(positives)
+    return ModelBundle(
+        version=version or datetime.now(UTC).strftime("v%Y%m%d%H%M%S"),
+        created_at=datetime.now(UTC).isoformat(timespec="seconds"),
+        user_ids=list(enc.user_ids),
+        items=items,
+        train=explicit,
+        popularity=popularity,
+        content=content,
+        als=als,
+        cuisine_sim=cuisine_similarity(items, min_restaurants=1),
+        weights=weights or dict(DEFAULT_WEIGHTS),
+        params={"als_factors": als_factors, "als_iterations": als_iterations, "seed": seed},
+        metrics=metrics or {},
+        dataset_fingerprint=dataset_fingerprint,
+    )
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def save_bundle(bundle: ModelBundle, models_dir: Path) -> Path:
+    out = Path(models_dir) / bundle.version
+    if out.exists():
+        raise FileExistsError(f"{out} already exists; versions are immutable")
+    out.mkdir(parents=True)
+    path = out / "bundle.joblib"
+    joblib.dump(bundle, path, compress=3)
+    meta = bundle.metadata() | {"sha256": _sha256(path)}
+    (out / "metadata.json").write_text(json.dumps(meta, indent=2, default=str), encoding="utf-8")
+    return out
+
+
+class BundleIntegrityError(RuntimeError):
+    pass
+
+
+def latest_version(models_dir: Path) -> Path:
+    dirs = sorted(p for p in Path(models_dir).iterdir() if (p / "metadata.json").is_file())
+    if not dirs:
+        raise FileNotFoundError(f"no model bundles in {models_dir}")
+    return dirs[-1]
+
+
+def load_bundle(version_dir: Path) -> ModelBundle:
+    version_dir = Path(version_dir)
+    meta = json.loads((version_dir / "metadata.json").read_text(encoding="utf-8"))
+    path = version_dir / "bundle.joblib"
+    if _sha256(path) != meta.get("sha256"):
+        raise BundleIntegrityError(f"{path} does not match the sha256 in metadata.json")
+    bundle = joblib.load(path)
+    if not isinstance(bundle, ModelBundle):
+        raise BundleIntegrityError("file does not contain a ModelBundle")
+    return bundle
+
+
+def main(argv: list[str] | None = None) -> int:
+    from hungrezy_ml.data.pipeline import load_processed
+
+    p = argparse.ArgumentParser(description="Train and save a serving model bundle.")
+    p.add_argument("--sample", type=int)
+    p.add_argument("--version")
+    p.add_argument("--factors", type=int, default=64)
+    a = p.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    paths = get_paths().ensure()
+    cols = ["user_id", "business_id", "rating"]
+    inter = load_processed("interactions", sample=a.sample, paths=paths, columns=cols)
+    rest = load_processed("restaurants", sample=a.sample, paths=paths)
+    b = build_bundle(inter, rest, version=a.version, als_factors=a.factors)
+    out = save_bundle(b, paths.models)
+    log.info("saved %s (%d users, %d items)", out, b.n_users, b.n_items)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+
+__all__ = ["ModelBundle", "build_bundle", "latest_version", "load_bundle", "np", "save_bundle"]
