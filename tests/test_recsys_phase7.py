@@ -169,8 +169,14 @@ def test_ltr_refuses_leaky_periods(fitted):
     with pytest.raises(LeakageError):
         build_ltr_frame(models, users, cands, labels=labels)
     with pytest.raises(LeakageError):
-        build_ltr_frame(models, users, cands, labels=labels,
-                        feature_cutoff=pd.Timestamp("2020-01-01"), label_start=pd.Timestamp("2019-01-01"))  # fmt: skip
+        build_ltr_frame(
+            models,
+            users,
+            cands,
+            labels=labels,
+            feature_cutoff=pd.Timestamp("2020-01-01"),
+            label_start=pd.Timestamp("2019-01-01"),
+        )
 
 
 def test_ltr_end_to_end_beats_popularity_on_unseen_users():
@@ -183,8 +189,15 @@ def test_ltr_end_to_end_beats_popularity_on_unseen_users():
     cutoff = pd.Timestamp("2020-01-01")
     users = np.arange(20)
     cands = generate_candidates(models, users, 8, seen=feat)
-    frame = build_ltr_frame(models, users, cands, item_features=item_feats, labels=lab,
-                            feature_cutoff=cutoff, label_start=cutoff)  # fmt: skip
+    frame = build_ltr_frame(
+        models,
+        users,
+        cands,
+        item_features=item_feats,
+        labels=lab,
+        feature_cutoff=cutoff,
+        label_start=cutoff,
+    )
     train_users = np.r_[0:5, 10:15]
     test_users = np.r_[5:10, 15:20]
     tr = frame[frame.user_idx.isin(train_users)]

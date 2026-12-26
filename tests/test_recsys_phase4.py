@@ -215,12 +215,20 @@ def test_content_requires_matching_docs():
 
 
 def test_item_documents_from_processed_restaurants():
-    df = pd.DataFrame({
-        "cuisines": [["Thai Food"], []], "price_range": [2.0, np.nan],
-        "delivery": [True, None], "takeout": [None, None], "outdoor_seating": [False, None],
-        "good_for_kids": [None, None], "reservations": [None, None],
-        "alcohol": ["full_bar", None], "wifi": [None, None], "noise_level": [None, None],
-    })  # fmt: skip
+    df = pd.DataFrame(
+        {
+            "cuisines": [["Thai Food"], []],
+            "price_range": [2.0, np.nan],
+            "delivery": [True, None],
+            "takeout": [None, None],
+            "outdoor_seating": [False, None],
+            "good_for_kids": [None, None],
+            "reservations": [None, None],
+            "alcohol": ["full_bar", None],
+            "wifi": [None, None],
+            "noise_level": [None, None],
+        }
+    )
     docs = item_documents(df)
     assert docs[0] == ["cuisine=thai_food", "price=2", "delivery", "alcohol=full_bar"]
     assert docs[1] == []

@@ -57,10 +57,24 @@ def make_user(i: int) -> dict:
         "fans": 0,
         "average_stars": 4.1,
     }
-    row.update({f"compliment_{c}": 0 for c in [
-        "hot", "more", "profile", "cute", "list", "note",
-        "plain", "cool", "funny", "writer", "photos",
-    ]})  # fmt: skip
+    row.update(
+        {
+            f"compliment_{c}": 0
+            for c in [
+                "hot",
+                "more",
+                "profile",
+                "cute",
+                "list",
+                "note",
+                "plain",
+                "cool",
+                "funny",
+                "writer",
+                "photos",
+            ]
+        }
+    )
     return row
 
 

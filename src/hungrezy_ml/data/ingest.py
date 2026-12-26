@@ -227,8 +227,12 @@ def convert_entity(
     )
     log.info(
         "%s: %d rows written, %d rejected, %.1fs -> %s",
-        entity, stats.rows_written, stats.rejected_rows, stats.seconds, output,
-    )  # fmt: skip
+        entity,
+        stats.rows_written,
+        stats.rejected_rows,
+        stats.seconds,
+        output,
+    )
     return stats
 
 
@@ -262,9 +266,12 @@ def check_raw_files(raw_dir: Path) -> dict[str, int | None]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Convert Yelp JSON Lines files to Parquet.")
     parser.add_argument(
-        "--entity", nargs="+", choices=[*ENTITIES, "all"], default=["all"],
+        "--entity",
+        nargs="+",
+        choices=[*ENTITIES, "all"],
+        default=["all"],
         help="which files to convert (default: all)",
-    )  # fmt: skip
+    )
     parser.add_argument("--limit", type=int, help="only the first N rows (writes a sample file)")
     parser.add_argument("--chunk-size", type=int, default=DEFAULT_CHUNK_SIZE)
     parser.add_argument("--strict", action="store_true", help="fail on the first bad row")
@@ -290,9 +297,14 @@ def main(argv: list[str] | None = None) -> int:
 
     for e in entities:
         convert_entity(
-            e, paths.data_raw, paths.data_interim,
-            chunk_size=args.chunk_size, limit=args.limit, strict=args.strict, force=args.force,
-        )  # fmt: skip
+            e,
+            paths.data_raw,
+            paths.data_interim,
+            chunk_size=args.chunk_size,
+            limit=args.limit,
+            strict=args.strict,
+            force=args.force,
+        )
     return 0
 
 

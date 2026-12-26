@@ -40,9 +40,18 @@ class EntitySpec:
 
 
 _COMPLIMENTS = [
-    "hot", "more", "profile", "cute", "list", "note",
-    "plain", "cool", "funny", "writer", "photos",
-]  # fmt: skip
+    "hot",
+    "more",
+    "profile",
+    "cute",
+    "list",
+    "note",
+    "plain",
+    "cool",
+    "funny",
+    "writer",
+    "photos",
+]
 
 ENTITIES: dict[str, EntitySpec] = {
     "business": EntitySpec(

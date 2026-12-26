@@ -50,10 +50,16 @@ def test_parse_categories_strips_and_dedupes():
 
 
 def test_extract_attributes():
-    a = extract_attributes(json.dumps({
-        "RestaurantsPriceRange2": "3", "RestaurantsDelivery": "True",
-        "WiFi": "u'free'", "OutdoorSeating": "None",
-    }))  # fmt: skip
+    a = extract_attributes(
+        json.dumps(
+            {
+                "RestaurantsPriceRange2": "3",
+                "RestaurantsDelivery": "True",
+                "WiFi": "u'free'",
+                "OutdoorSeating": "None",
+            }
+        )
+    )
     assert a["price_range"] == 3
     assert a["delivery"] is True
     assert a["wifi"] == "free"
@@ -118,9 +124,12 @@ def test_clean_reviews_rules():
     rows[3]["user_id"] = None
     out, rep = clean_reviews(_rev_df(rows), {f"b{i}" for i in range(5)})
     assert rep.dropped == {
-        "null_key_field": 1, "duplicate_review_id": 0, "invalid_stars": 1,
-        "date_before_yelp": 1, "business_not_kept": 1,
-    }  # fmt: skip
+        "null_key_field": 1,
+        "duplicate_review_id": 0,
+        "invalid_stars": 1,
+        "date_before_yelp": 1,
+        "business_not_kept": 1,
+    }
     assert out["stars"].dtype == "int8"
     validate("reviews", out)
 
@@ -132,11 +141,31 @@ def test_clean_reviews_drops_future_dates():
 
 
 def test_build_interactions_keeps_latest_rating():
-    rev = _rev_df([
-        {"review_id": "r1", "user_id": "u", "business_id": "b", "stars": 2.0, "date": "2018-01-01 00:00:00"},
-        {"review_id": "r2", "user_id": "u", "business_id": "b", "stars": 5.0, "date": "2020-01-01 00:00:00"},
-        {"review_id": "r3", "user_id": "u", "business_id": "c", "stars": 4.0, "date": "2019-01-01 00:00:00"},
-    ]).astype({"stars": "int8"})  # fmt: skip
+    rev = _rev_df(
+        [
+            {
+                "review_id": "r1",
+                "user_id": "u",
+                "business_id": "b",
+                "stars": 2.0,
+                "date": "2018-01-01 00:00:00",
+            },
+            {
+                "review_id": "r2",
+                "user_id": "u",
+                "business_id": "b",
+                "stars": 5.0,
+                "date": "2020-01-01 00:00:00",
+            },
+            {
+                "review_id": "r3",
+                "user_id": "u",
+                "business_id": "c",
+                "stars": 4.0,
+                "date": "2019-01-01 00:00:00",
+            },
+        ]
+    ).astype({"stars": "int8"})
     inter = build_interactions(rev).set_index("business_id")
     assert inter.loc["b", "rating"] == 5
     assert inter.loc["b", "n_reviews"] == 2
@@ -179,18 +208,24 @@ def test_referential_integrity_reports_orphans():
 def test_k_core_iterates_to_fixed_point():
     # u3 has 2 interactions; one is with item c, which only u3 rated. Removing c
     # pushes u3 below 2, which then pushes item b below 2.
-    df = pd.DataFrame({
-        "user_id": ["u1", "u1", "u2", "u2", "u3", "u3"],
-        "business_id": ["a", "b", "a", "d", "b", "c"],
-    })  # fmt: skip
+    df = pd.DataFrame(
+        {
+            "user_id": ["u1", "u1", "u2", "u2", "u3", "u3"],
+            "business_id": ["a", "b", "a", "d", "b", "c"],
+        }
+    )
     out = k_core(df, min_user=2, min_item=2)
     assert out.empty
 
 
 def test_k_core_result_satisfies_thresholds():
     rng = np.random.default_rng(0)
-    df = pd.DataFrame({"user_id": rng.integers(0, 50, 600).astype(str),
-                       "business_id": rng.integers(0, 40, 600).astype(str)}).drop_duplicates()  # fmt: skip
+    df = pd.DataFrame(
+        {
+            "user_id": rng.integers(0, 50, 600).astype(str),
+            "business_id": rng.integers(0, 40, 600).astype(str),
+        }
+    ).drop_duplicates()
     out = k_core(df, min_user=5, min_item=5)
     assert (out["user_id"].value_counts() >= 5).all()
     assert (out["business_id"].value_counts() >= 5).all()

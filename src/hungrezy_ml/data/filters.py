@@ -62,8 +62,13 @@ class IdEncoder:
     def n_items(self) -> int:
         return len(self.item_ids)
 
-    def transform(self, df: pd.DataFrame, user_col="user_id", item_col="business_id",
-                  drop_unknown: bool = True) -> pd.DataFrame:  # fmt: skip
+    def transform(
+        self,
+        df: pd.DataFrame,
+        user_col="user_id",
+        item_col="business_id",
+        drop_unknown: bool = True,
+    ) -> pd.DataFrame:
         """Add user_idx/item_idx. Unknown IDs (cold users/items) get -1, or are dropped."""
         u = self.user_ids.get_indexer(df[user_col])
         i = self.item_ids.get_indexer(df[item_col])

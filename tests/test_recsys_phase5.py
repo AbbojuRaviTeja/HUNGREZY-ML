@@ -43,10 +43,17 @@ def test_topk_neighbors_match_brute_force(block):
 
 def test_shrinkage_penalises_low_support():
     # rows 0,1 share 1 co-rated column; rows 2,3 share 4 (same cosine = 1.0)
-    x = sp.csr_matrix(np.array([
-        [1, 0, 0, 0, 0], [1, 0, 0, 0, 0],
-        [0, 1, 1, 1, 1], [0, 1, 1, 1, 1],
-    ], dtype=float))  # fmt: skip
+    x = sp.csr_matrix(
+        np.array(
+            [
+                [1, 0, 0, 0, 0],
+                [1, 0, 0, 0, 0],
+                [0, 1, 1, 1, 1],
+                [0, 1, 1, 1, 1],
+            ],
+            dtype=float,
+        )
+    )
     sim = topk_cosine_neighbors(x, k=1, shrinkage=4).toarray()
     assert sim[0, 1] == pytest.approx(1 / (1 + 4))
     assert sim[2, 3] == pytest.approx(4 / (4 + 4))

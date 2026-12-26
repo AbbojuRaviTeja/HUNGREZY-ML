@@ -34,10 +34,11 @@ def clustered_matrix(seed: int = 0) -> sp.csr_matrix:
 
 def cluster_docs() -> list[list[str]]:
     return [
-        ["cuisine=pizza", "cuisine=italian", "price=1"] if i < 10
+        ["cuisine=pizza", "cuisine=italian", "price=1"]
+        if i < 10
         else ["cuisine=sushi", "cuisine=japanese", "price=3"]
         for i in range(N_ITEMS)
-    ]  # fmt: skip
+    ]
 
 
 def in_own_cluster(user: int, items: np.ndarray) -> np.ndarray:

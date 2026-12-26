@@ -53,9 +53,12 @@ def run_pipeline(paths: ProjectPaths, *, sample: int | None = None) -> dict:
     # Push the restaurant filter down to Parquet so non-restaurant reviews are never loaded.
     ids = restaurants["business_id"].tolist()
     rev_raw = load_entity(
-        "review", sample=sample, paths=paths, columns=REVIEW_COLUMNS,
+        "review",
+        sample=sample,
+        paths=paths,
+        columns=REVIEW_COLUMNS,
         filters=[("business_id", "in", ids)] if ids else None,
-    )  # fmt: skip
+    )
     as_of = rev_raw["date"].max() if len(rev_raw) else None
     reviews, rep_r = clean_reviews(rev_raw, set(ids), as_of=as_of)
     del rev_raw
@@ -64,9 +67,12 @@ def run_pipeline(paths: ProjectPaths, *, sample: int | None = None) -> dict:
     interactions = build_interactions(reviews)
     user_ids = interactions["user_id"].unique().tolist()
     users_raw = load_entity(
-        "user", sample=sample, paths=paths, columns=USER_COLUMNS,
+        "user",
+        sample=sample,
+        paths=paths,
+        columns=USER_COLUMNS,
         filters=[("user_id", "in", user_ids)] if user_ids else None,
-    )  # fmt: skip
+    )
     users, rep_u = clean_users(users_raw, set(user_ids))
     del users_raw
 
@@ -74,10 +80,17 @@ def run_pipeline(paths: ProjectPaths, *, sample: int | None = None) -> dict:
     # (they are real behaviour) and add a placeholder row with no profile data.
     missing = sorted(set(user_ids) - set(users["user_id"]))
     if missing:
-        filler = pd.DataFrame({"user_id": missing}).assign(
-            yelping_since=pd.NaT, yelp_review_count=0, yelp_average_stars=float("nan"),
-            fans=0, n_elite_years=0,
-        ).astype(users.dtypes.to_dict())  # fmt: skip
+        filler = (
+            pd.DataFrame({"user_id": missing})
+            .assign(
+                yelping_since=pd.NaT,
+                yelp_review_count=0,
+                yelp_average_stars=float("nan"),
+                fans=0,
+                n_elite_years=0,
+            )
+            .astype(users.dtypes.to_dict())
+        )
         users = pd.concat([users, filler], ignore_index=True)
 
     tables = {
@@ -111,8 +124,13 @@ def run_pipeline(paths: ProjectPaths, *, sample: int | None = None) -> dict:
     return report
 
 
-def load_processed(name: str, *, sample: int | None = None, paths: ProjectPaths | None = None,
-                   columns: list[str] | None = None) -> pd.DataFrame:  # fmt: skip
+def load_processed(
+    name: str,
+    *,
+    sample: int | None = None,
+    paths: ProjectPaths | None = None,
+    columns: list[str] | None = None,
+) -> pd.DataFrame:
     paths = paths or get_paths()
     suffix = f".sample{sample}" if sample else ""
     path = paths.data_processed / f"{name}{suffix}.parquet"

@@ -216,8 +216,12 @@ class ALSRecommender(_FactorModel):
         if alpha < 0 or reg < 0:
             raise ValueError("alpha and reg must be >= 0")
         self.factors, self.iterations, self.reg, self.alpha, self.seed = (
-            factors, iterations, reg, alpha, seed,
-        )  # fmt: skip
+            factors,
+            iterations,
+            reg,
+            alpha,
+            seed,
+        )
 
     def _solve_side(self, r: sp.csr_matrix, fixed: np.ndarray) -> np.ndarray:
         f = fixed.shape[1]
@@ -294,9 +298,12 @@ class BPRRecommender(_FactorModel):
 
     @staticmethod
     def sample_negatives(
-        users: np.ndarray, positive_keys: np.ndarray, n_items: int, rng: np.random.Generator,
+        users: np.ndarray,
+        positive_keys: np.ndarray,
+        n_items: int,
+        rng: np.random.Generator,
         max_tries: int = 50,
-    ) -> np.ndarray:  # fmt: skip
+    ) -> np.ndarray:
         """Uniform j with (u, j) NOT observed. positive_keys = sorted u * n_items + i."""
         j = rng.integers(0, n_items, users.size)
         for _ in range(max_tries):
@@ -372,14 +379,22 @@ class ImplicitLibRecommender(_FactorModel):
         ui = self.train_.astype(np.float32)
         if self.algorithm == "als":
             m = AlternatingLeastSquares(
-                factors=self.factors, regularization=self.reg, alpha=self.alpha,
-                iterations=self.iterations, random_state=self.seed, num_threads=1,
-            )  # fmt: skip
+                factors=self.factors,
+                regularization=self.reg,
+                alpha=self.alpha,
+                iterations=self.iterations,
+                random_state=self.seed,
+                num_threads=1,
+            )
         else:
             m = BayesianPersonalizedRanking(
-                factors=self.factors, learning_rate=self.lr, regularization=self.reg,
-                iterations=self.iterations, random_state=self.seed, num_threads=1,
-            )  # fmt: skip
+                factors=self.factors,
+                learning_rate=self.lr,
+                regularization=self.reg,
+                iterations=self.iterations,
+                random_state=self.seed,
+                num_threads=1,
+            )
         m.fit(ui, show_progress=False)
         self.user_factors_ = np.asarray(m.user_factors, dtype=np.float64)
         self.item_factors_ = np.asarray(m.item_factors, dtype=np.float64)
