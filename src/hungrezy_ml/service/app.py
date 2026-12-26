@@ -23,6 +23,7 @@ from hungrezy_ml.service.metrics import install as install_metrics
 from hungrezy_ml.service.schemas import (
     BatchRequest,
     BatchResponse,
+    ExplanationResponse,
     HealthResponse,
     Location,
     PreferenceAck,
@@ -30,6 +31,7 @@ from hungrezy_ml.service.schemas import (
     ReadyResponse,
     RecommendationFilters,
     RecommendationResponse,
+    SearchResponse,
     SimilarCuisine,
     SimilarRestaurantsResponse,
 )
@@ -114,6 +116,15 @@ def v1_similar(
     )
 
 
+@v1.post("/restaurants/{business_id}/explanation", response_model=ExplanationResponse)
+def v1_explain(business_id: str, body: MlRecommendRequest, engine: Engine) -> ExplanationResponse:
+    """Why `business_id` suits the profile in the body (same fold-in as /v1/recommendations)."""
+    try:
+        return engine.explain_profile(body, business_id)
+    except UnknownRestaurantError:
+        raise HTTPException(status_code=404, detail="unknown restaurant") from None
+
+
 @health.get("/health", response_model=HealthResponse)
 def liveness() -> HealthResponse:
     return HealthResponse(status="ok")
@@ -137,6 +148,34 @@ def recommend(user_id: str, engine: Engine, f: Filters, request: Request) -> Rec
     return RecommendationResponse(
         user_id=user_id, strategy=strategy, model_version=engine.version, items=items
     )
+
+
+@recs.get(
+    "/users/{user_id}/recommendations/{business_id}/explanation",
+    response_model=ExplanationResponse,
+)
+def explain(user_id: str, business_id: str, engine: Engine, f: Filters) -> ExplanationResponse:
+    try:
+        return engine.explain(user_id, business_id, f)
+    except UnknownRestaurantError:
+        raise HTTPException(status_code=404, detail="unknown restaurant") from None
+
+
+@recs.get("/search", response_model=SearchResponse)
+def search(
+    q: Annotated[str, Query(min_length=1, max_length=200)],
+    engine: Engine,
+    f: Filters,
+    request: Request,
+) -> SearchResponse:
+    if not q.strip():
+        raise HTTPException(status_code=422, detail="q is blank")
+    try:
+        items = engine.search(q, f)
+    except RuntimeError as e:
+        raise HTTPException(status_code=501, detail=str(e)) from None
+    _count(request, "search", len(items))
+    return SearchResponse(query=q, model_version=engine.version, items=items)
 
 
 @recs.post("/recommendations/batch", response_model=BatchResponse)

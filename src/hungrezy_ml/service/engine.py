@@ -24,10 +24,19 @@ import scipy.sparse as sp
 from hungrezy_ml.recsys.base import top_k
 from hungrezy_ml.recsys.content import preference_tokens
 from hungrezy_ml.recsys.context import distance_relevance, haversine_km, mmr_rerank
+from hungrezy_ml.recsys.explain import (
+    ASPECT_PHRASES,
+    als_contributions,
+    aspect_highlights,
+    aspect_means,
+    user_history,
+)
 from hungrezy_ml.recsys.hybrid import normalize_scores
 from hungrezy_ml.service.bundle import ModelBundle
 from hungrezy_ml.service.contract_v1 import MlRecommendRequest, decayed_weights
 from hungrezy_ml.service.schemas import (
+    ExplanationReason,
+    ExplanationResponse,
     PreferenceAck,
     PreferenceUpdate,
     RecommendationFilters,
@@ -73,6 +82,9 @@ class RecommendationEngine:
             visits = normalize_scores(np.log1p(ck.popularity)[None, :])[0]
             self._pop = (1 - CHECKIN_POP_WEIGHT) * self._pop + CHECKIN_POP_WEIGHT * visits
         self._blocked = getattr(bundle, "blocked", None)
+        self._semantic = getattr(bundle, "semantic", None)
+        self._sentiment = getattr(bundle, "sentiment", None)
+        self._aspect_means = aspect_means(self._sentiment) if self._sentiment is not None else {}
         self._prefs: dict[str, UserPreferences] = {}
         self._lock = threading.Lock()  # preference writes may come from concurrent requests
 
@@ -115,6 +127,8 @@ class RecommendationEngine:
         shared = sorted(set(self._cuisines[item]) & liked_cuisines)
         if shared:
             return [f"Matches your interest in {', '.join(shared[:2])}"]
+        if strategy == "search":
+            return ["Matches your search"]
         if strategy == "personalized":
             return ["Liked by people with similar taste"]
         return ["Highly rated"]
@@ -283,6 +297,130 @@ class RecommendationEngine:
         )
 
     # ------------------------------------------------------------------ v1 contract
+
+    # ------------------------------------------------------------------ search
+
+    def search(self, query: str, f: RecommendationFilters) -> list[RecommendedRestaurant]:
+        """Free-text search (nlp/semantic.py), under the same filters as recommendations."""
+        if self._semantic is None:
+            raise RuntimeError("this model bundle has no search index")
+        eligible, dist = self._eligible(f)
+        sim = self._semantic.query_scores(query)
+        eligible &= sim > 0  # nothing in common with the query: not a result
+        # Relevance first; quality only separates near-equal matches.
+        scores = 0.9 * sim + 0.1 * self._pop
+        if dist is not None:
+            scores = (1 - DISTANCE_WEIGHT) * scores + DISTANCE_WEIGHT * distance_relevance(dist)
+        idx, sc = top_k(scores[None, :], f.k, eligible=eligible)
+        return self._to_items(idx[0], sc[0], dist, "search", set())
+
+    # ------------------------------------------------------------------ explanations
+
+    def _explain(
+        self,
+        item: int,
+        hist_items: np.ndarray,
+        hist_values: np.ndarray,
+        liked_cuisines: set[str],
+        f: RecommendationFilters,
+    ) -> ExplanationResponse:
+        b = self.bundle
+        names = b.items["name"].tolist()
+        ids = b.items["business_id"].tolist()
+        reasons: list[ExplanationReason] = []
+        als_score = None
+        if hist_items.size:
+            als_score, parts = als_contributions(b.als, hist_items, hist_values, item)
+            positive = [p for p in parts if p.contribution > 0 and p.item != item]
+            total = sum(p.contribution for p in positive)
+            for p in positive[:3]:
+                reasons.append(
+                    ExplanationReason(
+                        kind="liked_similar",
+                        text=f"Because you liked {names[p.item]}",
+                        weight=round(p.contribution / total, 4),
+                        business_id=ids[p.item],
+                    )
+                )
+        shared = sorted(set(self._cuisines[item]) & liked_cuisines)
+        if shared:
+            reasons.append(
+                ExplanationReason(kind="cuisine", text=f"Serves {', '.join(shared[:3])}")
+            )
+        praised = []
+        if self._sentiment is not None:
+            praised = aspect_highlights(self._sentiment.iloc[item], self._aspect_means)[:2]
+        for a, score, n in praised:
+            reasons.append(
+                ExplanationReason(
+                    kind="aspect",
+                    text=f"Reviewers praise {ASPECT_PHRASES[a]} ({n} mentions)",
+                    weight=round(score, 4),
+                )
+            )
+        if f.location is not None:
+            d = float(
+                haversine_km(
+                    f.location.latitude, f.location.longitude, self._lat[item], self._lon[item]
+                )
+            )
+            reasons.append(ExplanationReason(kind="distance", text=f"{d:.1f} km away"))
+        if f.hour is not None and self._checkins is not None and self._checkins.n_checkins:
+            rel = float(self._checkins.hour_relevance(f.hour)[item])
+            if rel >= 0.8:
+                reasons.append(
+                    ExplanationReason(
+                        kind="time_of_day",
+                        text=f"Usually busy around {f.hour:02d}:00",
+                        weight=round(rel, 4),
+                    )
+                )
+        stars, n_reviews = b.items["stars"].iloc[item], b.items["review_count"].iloc[item]
+        if stars is not None and not np.isnan(stars) and stars >= 4.0:
+            reasons.append(
+                ExplanationReason(
+                    kind="quality", text=f"Rated {stars:.1f} from {int(n_reviews)} reviews"
+                )
+            )
+        return ExplanationResponse(
+            business_id=ids[item],
+            model_version=self.version,
+            als_score=None if als_score is None else round(als_score, 6),
+            reasons=reasons,
+        )
+
+    def _item(self, business_id: str) -> int:
+        i = self.item_index.get(business_id)
+        if i is None:
+            raise UnknownRestaurantError(business_id)
+        return i
+
+    def explain(
+        self, user_id: str, business_id: str, f: RecommendationFilters
+    ) -> ExplanationResponse:
+        item = self._item(business_id)
+        uidx = self.user_index.get(user_id)
+        prefs = self._prefs.get(user_id)
+        liked_cuisines = set(prefs.cuisines) if prefs else set()
+        if uidx is not None:
+            hist_items, hist_values = user_history(self.bundle.als, uidx)
+        elif prefs is not None and prefs.liked_items:
+            hist_items = np.array(prefs.liked_items, dtype=np.int64)
+            hist_values = np.ones(len(hist_items))
+        else:
+            hist_items, hist_values = np.zeros(0, dtype=np.int64), np.zeros(0)
+        liked_cuisines |= {c for i in hist_items for c in self._cuisines[int(i)]}
+        return self._explain(item, hist_items, hist_values, liked_cuisines, f)
+
+    def explain_profile(self, req: MlRecommendRequest, business_id: str) -> ExplanationResponse:
+        """Explain for a profile sent by the backend, matching recommend_profile's fold-in."""
+        item = self._item(business_id)
+        positives, _ = decayed_weights(req.profile.interactions)
+        liked = {self.item_index[x]: w for x, w in positives.items() if x in self.item_index}
+        hist_items = np.fromiter(liked.keys(), dtype=np.int64, count=len(liked))
+        hist_values = np.fromiter(liked.values(), dtype=np.float64, count=len(liked))
+        wanted = set(req.profile.cuisines) | {c for i in liked for c in self._cuisines[i]}
+        return self._explain(item, hist_items, hist_values, wanted, RecommendationFilters())
 
     def recommend_profile(self, req: MlRecommendRequest) -> list[tuple[str, float, str]]:
         """Score from a profile sent by the backend (see contract_v1.py).

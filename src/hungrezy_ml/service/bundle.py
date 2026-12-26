@@ -33,6 +33,7 @@ import scipy.sparse as sp
 from hungrezy_ml import __version__
 from hungrezy_ml.config import get_paths
 from hungrezy_ml.data.filters import IdEncoder
+from hungrezy_ml.nlp.semantic import LsaEmbedder, SemanticIndex
 from hungrezy_ml.recsys.base import build_matrix, positive_feedback
 from hungrezy_ml.recsys.content import ContentBasedRecommender, cuisine_similarity, item_documents
 from hungrezy_ml.recsys.mf import ALSRecommender
@@ -84,6 +85,8 @@ class ModelBundle:
     # Optional parts, added later: bundles saved before they existed load with None.
     blocked: sp.csr_matrix | None = None  # pairs whose latest action was negative
     checkins: CheckinFeatures | None = None
+    semantic: SemanticIndex | None = None  # free-text search
+    sentiment: pd.DataFrame | None = None  # review aspect profiles, in item order
 
     @property
     def n_users(self) -> int:
@@ -146,12 +149,15 @@ def build_bundle(
     app_events: pd.DataFrame | None = None,
     checkins: pd.DataFrame | None = None,
     signal_config: SignalConfig | None = None,
+    sentiment: pd.DataFrame | None = None,
+    semantic_dim: int | None = 128,
 ) -> ModelBundle:
     """Train the serving models on ALL interactions (model choice was made offline).
 
     With `signal_config`, ALS learns from ratings, tips and app events combined (see
     recsys/signals.py); without it, from positive ratings only. `checkins` adds visit
-    popularity and hour-of-day profiles.
+    popularity and hour-of-day profiles. `sentiment` (restaurant_sentiment.parquet) adds
+    review aspects to explanations and search. `semantic_dim=None` skips the search index.
     """
     inter = interactions[interactions["business_id"].isin(restaurants["business_id"])]
     enc = IdEncoder.fit(inter)
@@ -179,6 +185,23 @@ def build_bundle(
         if c not in items:
             items[c] = None
     items = items[ITEM_COLUMNS].reset_index(drop=True)
+
+    sent = None
+    if sentiment is not None:
+        sent = sentiment.set_index("business_id").reindex(item_ids).reset_index()
+    semantic = None
+    if semantic_dim is not None:
+        full = restaurants.set_index("business_id").loc[item_ids].reset_index()
+        extra = None
+        if sent is not None:
+            from hungrezy_ml.recsys.explain import aspect_highlights, aspect_means
+
+            means = aspect_means(sent)
+            extra = [
+                " ".join(f"great {a}" for a, _, _ in aspect_highlights(r, means))
+                for _, r in sent.iterrows()
+            ]
+        semantic = SemanticIndex(LsaEmbedder(dim=semantic_dim, seed=seed)).fit(full, extra)
 
     popularity = PopularityRecommender("bayesian").fit(explicit)
     content = ContentBasedRecommender(item_documents(items)).fit(explicit)
@@ -209,6 +232,8 @@ def build_bundle(
         dataset_fingerprint=dataset_fingerprint,
         blocked=blocked,
         checkins=checkin_features(checkins, item_ids) if checkins is not None else None,
+        semantic=semantic,
+        sentiment=sent,
     )
 
 
@@ -281,6 +306,12 @@ def main(argv: list[str] | None = None) -> int:
         extra["checkins"] = load_processed("checkins", sample=a.sample, paths=paths)
     except FileNotFoundError:
         log.warning("checkins.parquet not found: no visit popularity or time-of-day profile")
+    suffix = f".sample{a.sample}" if a.sample else ""
+    sentiment_path = paths.data_processed / f"restaurant_sentiment{suffix}.parquet"
+    if sentiment_path.is_file():
+        extra["sentiment"] = pd.read_parquet(sentiment_path)
+    else:
+        log.warning("%s not found: explanations without review aspects", sentiment_path.name)
     b = build_bundle(inter, rest, version=a.version, als_factors=a.factors, **extra)
     out = save_bundle(b, paths.models)
     log.info("saved %s (%d users, %d items)", out, b.n_users, b.n_items)

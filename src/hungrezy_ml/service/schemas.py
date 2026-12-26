@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Strategy = Literal["personalized", "preferences", "popular"]
+ReasonKind = Literal["liked_similar", "cuisine", "distance", "time_of_day", "quality", "aspect"]
 
 
 class Location(BaseModel):
@@ -45,6 +46,26 @@ class RecommendationResponse(BaseModel):
     strategy: Strategy
     model_version: str
     items: list[RecommendedRestaurant]
+
+
+class SearchResponse(BaseModel):
+    query: str
+    model_version: str
+    items: list[RecommendedRestaurant]
+
+
+class ExplanationReason(BaseModel):
+    kind: ReasonKind
+    text: str
+    weight: float | None = None  # share of the collaborative score, for liked_similar
+    business_id: str | None = None  # the past restaurant, for liked_similar
+
+
+class ExplanationResponse(BaseModel):
+    business_id: str
+    model_version: str
+    als_score: float | None  # exact sum of all collaborative contributions
+    reasons: list[ExplanationReason]
 
 
 class BatchRequest(BaseModel):

@@ -262,6 +262,11 @@ class ALSRecommender(_FactorModel):
             self.user_factors_ = self._solve_side(self.train_, self.item_factors_)
             self.item_factors_ = self._solve_side(rt, self.user_factors_)
             self.loss_history_.append(self.loss())
+        # Finish with a user step: each x_u is then the exact ridge solution for the FINAL
+        # item factors (the same solve as fold_in). It can only lower the loss, and it makes
+        # the per-item score decomposition in recsys/explain.py exact for served scores.
+        self.user_factors_ = self._solve_side(self.train_, self.item_factors_)
+        self.loss_history_.append(self.loss())
         return self
 
     def fold_in(self, items: np.ndarray, values: np.ndarray | None = None) -> np.ndarray:
