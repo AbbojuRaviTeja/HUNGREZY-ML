@@ -36,6 +36,21 @@ Each output `interim/<entity>.parquet` comes with a `<entity>.manifest.json` lis
 source size, row counts, rejected rows and timing. Load data with
 `hungrezy_ml.data.loaders.load_entity(...)`, and always pass `columns=` for `review`.
 
+4. Clean, validate and build the processed datasets:
+
+```bash
+uv run python -m hungrezy_ml.data.pipeline --sample 10000   # on the sample files
+uv run python -m hungrezy_ml.data.pipeline                  # full run
+```
+
+This writes `processed/` with `restaurants`, `users`, `reviews`, `interactions` (explicit
+feedback), `tips`, `implicit_events` (implicit feedback) and `checkins` (restaurant-level
+visits) as Parquet, plus `restaurants_catalog.jsonl` for the backend import,
+`cleaning_report.json`, and `quality_report.json` / `quality_report.md` (column profiles,
+null rates, density, activity distributions). Every table passes a Pandera contract and
+cross-table referential-integrity checks before anything is written.
+See [docs/data_dictionary.md](docs/data_dictionary.md) for every column and transformation.
+
 ## Common commands
 
 ```bash
