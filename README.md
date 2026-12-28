@@ -55,6 +55,7 @@ See [docs/data_dictionary.md](docs/data_dictionary.md) for every column and tran
 
 ```bash
 uv run python -m hungrezy_ml.evaluation.run                 # offline comparison of all models
+uv run python -m hungrezy_ml.evaluation.cf_study            # KNN variants vs content-based (--synthetic for a demo)
 uv run python -m hungrezy_ml.nlp.sentiment                  # review aspect sentiment (optional)
 uv run python -m hungrezy_ml.service.bundle --signals       # train and save a serving bundle
 uv run python -m hungrezy_ml.pipeline.retrain               # retrain + promotion gate
