@@ -79,15 +79,35 @@ def test_knn_recovers_clusters_and_is_valid(cls, implicit):
 
 
 @pytest.mark.parametrize("cls", [ItemKNNRecommender, UserKNNRecommender])
-def test_knn_predictions_in_range_and_sensible(cls):
+def test_knn_predictions_in_range(cls):
     train = clustered_matrix()
     model = cls(k=5, shrinkage=0.0).fit(train)
-    own = next(i for i in range(10) if train[0, i] == 0)
-    other = next(i for i in range(10, 20) if train[0, i] == 0)
-    p_own, p_other = model.predict(0, own), model.predict(0, other)
-    assert 1 <= p_other <= 5
-    assert 1 <= p_own <= 5
-    assert p_own >= p_other
+    unseen = [(u, i) for u in range(20) for i in range(20) if train[u, i] == 0]
+    preds = model.predict_many(*map(np.array, zip(*unseen, strict=True)))
+    assert np.all((preds >= 1) & (preds <= 5))
+
+
+def test_item_knn_prediction_follows_the_evidence():
+    """Evidence from a disliked neighbour pulls a prediction below the user's mean; with no
+    evidence at all the prediction is exactly the user's mean (the documented fallback).
+
+    Note the consequence: an item with no evidence can out-predict one with slightly
+    negative evidence. That is why ranking uses score(), not predicted ratings.
+    """
+    train = clustered_matrix()
+    model = ItemKNNRecommender(k=5, shrinkage=0.0).fit(train)
+    mean0 = train[0].data.mean()
+    disliked = [int(i) for i, r in zip(train[0].indices, train[0].data, strict=True) if r <= 2]
+    rated = set(train[0].indices.tolist())
+    for i in range(20):
+        if i in rated:
+            continue
+        evidence = set(model.sim_[i].indices.tolist()) & rated
+        p = model.predict(0, i)
+        if not evidence:
+            assert p == pytest.approx(mean0)
+        elif evidence <= set(disliked):
+            assert p < mean0
 
 
 @pytest.mark.parametrize("cls", [ItemKNNRecommender, UserKNNRecommender])
