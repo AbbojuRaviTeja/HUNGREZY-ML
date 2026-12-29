@@ -36,6 +36,9 @@ from hungrezy_ml.data.filters import IdEncoder
 from hungrezy_ml.nlp.semantic import LsaEmbedder, SemanticIndex
 from hungrezy_ml.recsys.base import build_matrix, positive_feedback
 from hungrezy_ml.recsys.content import ContentBasedRecommender, cuisine_similarity, item_documents
+from hungrezy_ml.recsys.context import DEFAULT_TAU_KM
+from hungrezy_ml.recsys.hybrid_engine import HybridConfig
+from hungrezy_ml.recsys.knn import ItemKNNRecommender
 from hungrezy_ml.recsys.mf import ALSRecommender
 from hungrezy_ml.recsys.popularity import (
     CheckinFeatures,
@@ -87,6 +90,8 @@ class ModelBundle:
     checkins: CheckinFeatures | None = None
     semantic: SemanticIndex | None = None  # free-text search
     sentiment: pd.DataFrame | None = None  # review aspect profiles, in item order
+    knn: ItemKNNRecommender | None = None  # item-based CF source of the hybrid engine
+    hybrid: dict[str, Any] | None = None  # HybridConfig.as_dict(); None = defaults
 
     @property
     def n_users(self) -> int:
@@ -151,6 +156,9 @@ def build_bundle(
     signal_config: SignalConfig | None = None,
     sentiment: pd.DataFrame | None = None,
     semantic_dim: int | None = 128,
+    hybrid_config: HybridConfig | None = None,
+    tau_km: float = DEFAULT_TAU_KM,
+    knn_neighbours: int = 50,
 ) -> ModelBundle:
     """Train the serving models on ALL interactions (model choice was made offline).
 
@@ -158,6 +166,8 @@ def build_bundle(
     recsys/signals.py); without it, from positive ratings only. `checkins` adds visit
     popularity and hour-of-day profiles. `sentiment` (restaurant_sentiment.parquet) adds
     review aspects to explanations and search. `semantic_dim=None` skips the search index.
+    `hybrid_config` and `tau_km` (distance decay, km) come from the hybrid study; the
+    item-KNN model is the hybrid's collaborative source.
     """
     inter = interactions[interactions["business_id"].isin(restaurants["business_id"])]
     enc = IdEncoder.fit(inter)
@@ -208,7 +218,12 @@ def build_bundle(
     als = ALSRecommender(
         factors=als_factors, iterations=als_iterations, reg=als_reg, alpha=als_alpha, seed=seed
     ).fit(als_input)
+    knn = ItemKNNRecommender(knn_neighbours, implicit=True, alpha=0.0, shrinkage=10.0).fit(
+        als_input
+    )
     params: dict[str, Any] = {
+        "tau_km": tau_km,
+        "knn_neighbours": knn_neighbours,
         "als_factors": als_factors,
         "als_iterations": als_iterations,
         "als_reg": als_reg,
@@ -234,6 +249,8 @@ def build_bundle(
         checkins=checkin_features(checkins, item_ids) if checkins is not None else None,
         semantic=semantic,
         sentiment=sent,
+        knn=knn,
+        hybrid=(hybrid_config or HybridConfig()).as_dict(),
     )
 
 

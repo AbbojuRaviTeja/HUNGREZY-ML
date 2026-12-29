@@ -1,12 +1,15 @@
 """Inference engine: turns a request into ranked restaurants. No HTTP code here, so it can
 be tested directly and reused by batch jobs.
 
-Strategy per request (switching hybrid):
-  * personalized: a user known to the trained model. Weighted blend of ALS, content
-    profile and Bayesian popularity (min-max normalised per request).
-  * preferences: unknown to the model but has onboarding preferences or liked places.
-    Content profile from preference tokens, plus an ALS fold-in from the liked places.
-  * popular: nothing known. Bayesian weighted rating (location-aware if a location is given).
+Every list (known Yelp user, onboarding-only user, app profile from the backend) is
+ranked by ONE hybrid engine (recsys/hybrid_engine.py): content, item-based CF, ALS,
+popularity and geographic candidates are merged, normalised and blended with the
+bundle's weights, plus price, cuisine-affinity, rating and time-of-day features. CF and
+ALS weights shrink for users with little history (cold start), and MMR re-ranks when
+diversity is asked for. The response strategy says which kind of user it was:
+  * personalized: a user known to the trained model.
+  * preferences:  unknown to the model but with onboarding preferences or liked places.
+  * popular:      nothing known (popularity, plus distance if a location is given).
 
 Hard filters (eligibility) are applied before ranking, so an ineligible restaurant can
 never appear: closed (unless include_closed), outside the radius, above max_price, not in
@@ -22,8 +25,24 @@ import numpy as np
 import scipy.sparse as sp
 
 from hungrezy_ml.recsys.base import top_k
-from hungrezy_ml.recsys.content import preference_tokens
-from hungrezy_ml.recsys.context import distance_relevance, haversine_km, mmr_rerank
+from hungrezy_ml.recsys.candidates import (
+    CollaborativeSource,
+    ContentSource,
+    CuisineFeature,
+    GeoSource,
+    MatrixFactorizationSource,
+    PopularitySource,
+    PriceFeature,
+    RatingFeature,
+    TimeFeature,
+    UserContext,
+)
+from hungrezy_ml.recsys.context import (
+    DEFAULT_TAU_KM,
+    distance_relevance,
+    haversine_km,
+    rating_score,
+)
 from hungrezy_ml.recsys.explain import (
     ASPECT_PHRASES,
     als_contributions,
@@ -32,6 +51,7 @@ from hungrezy_ml.recsys.explain import (
     user_history,
 )
 from hungrezy_ml.recsys.hybrid import normalize_scores
+from hungrezy_ml.recsys.hybrid_engine import HybridConfig, HybridRecommender
 from hungrezy_ml.service.bundle import ModelBundle
 from hungrezy_ml.service.contract_v1 import MlRecommendRequest, decayed_weights
 from hungrezy_ml.service.schemas import (
@@ -43,10 +63,8 @@ from hungrezy_ml.service.schemas import (
     RecommendedRestaurant,
 )
 
-DISTANCE_WEIGHT = 0.2
-TIME_WEIGHT = 0.15  # weight of hour-of-day relevance when the request gives an hour
+DISTANCE_WEIGHT = 0.2  # for popularity-only lists (cuisine pages, search)
 CHECKIN_POP_WEIGHT = 0.3  # share of visit popularity in the popularity signal
-MMR_POOL = 100
 
 
 class UnknownRestaurantError(KeyError):
@@ -87,6 +105,38 @@ class RecommendationEngine:
         self._aspect_means = aspect_means(self._sentiment) if self._sentiment is not None else {}
         self._prefs: dict[str, UserPreferences] = {}
         self._lock = threading.Lock()  # preference writes may come from concurrent requests
+        self.hybrid = self._build_hybrid()
+
+    def _build_hybrid(self) -> HybridRecommender:
+        b = self.bundle
+        tau = float(b.params.get("tau_km", DEFAULT_TAU_KM)) if b.params else DEFAULT_TAU_KM
+        stars = b.items["stars"].astype("Float64").to_numpy(dtype=np.float64, na_value=np.nan)
+        reviews = b.items["review_count"].astype("Float64").to_numpy(dtype=np.float64, na_value=0)
+        scorers = [
+            ContentSource(b.content),
+            MatrixFactorizationSource(b.als),
+            PopularitySource(self._pop),
+            GeoSource(self._lat, self._lon, tau_km=tau),
+            PriceFeature(self._price),
+            CuisineFeature(self._cuisine_sets),
+            RatingFeature(rating_score(stars, reviews)),
+            TimeFeature(self._checkins),
+        ]
+        knn = getattr(b, "knn", None)
+        if knn is not None:  # bundles saved before Phase 7 have no CF source
+            scorers.append(CollaborativeSource(knn))
+        cfg = getattr(b, "hybrid", None)
+        config = HybridConfig(**cfg) if cfg else HybridConfig()
+        return HybridRecommender(
+            {sc.name: sc for sc in scorers},
+            config,
+            n_items=b.n_items,
+            item_tags=self._cuisine_sets,
+            item_factors=b.als.item_factors_,
+            lat=self._lat,
+            lon=self._lon,
+            names=b.items["name"].tolist(),
+        )
 
     # ------------------------------------------------------------------ helpers
 
@@ -110,18 +160,6 @@ class RecommendationEngine:
             if i is not None:
                 mask[i] = False
         return mask, dist
-
-    def _content_scores_from_prefs(self, p: UserPreferences) -> np.ndarray | None:
-        toks = preference_tokens(p.cuisines, p.price_range)
-        if p.liked_items:
-            docs = self.bundle.content.item_docs
-            toks += [t for i in p.liked_items for t in docs[i]]
-        if not toks:
-            return None
-        prof = self.bundle.content.profile_from_tokens(toks)
-        if prof.nnz == 0:
-            return None
-        return self.bundle.content.score_profiles(prof)[0]
 
     def _reasons(self, item: int, strategy: str, liked_cuisines: set[str]) -> list[str]:
         shared = sorted(set(self._cuisines[item]) & liked_cuisines)
@@ -158,86 +196,63 @@ class RecommendationEngine:
 
     # ------------------------------------------------------------------ public API
 
-    def recommend(self, user_id: str, f: RecommendationFilters):
+    def _context(self, user_id: str, f: RecommendationFilters) -> tuple[UserContext, str, set]:
+        """UserContext for a Yelp-trained or onboarding-only user, plus strategy and cuisines."""
         b = self.bundle
-        eligible, dist = self._eligible(f)
-        seen_row = sp.csr_matrix((1, b.n_items))
         uidx = self.user_index.get(user_id)
         prefs = self._prefs.get(user_id)
         liked_cuisines: set[str] = set(prefs.cuisines) if prefs else set()
-
+        loc = f.location
+        common = {
+            "cuisines": list(prefs.cuisines) if prefs else [],
+            "price_levels": [prefs.price_range] if prefs and prefs.price_range else [],
+            "location": (loc.latitude, loc.longitude) if loc is not None else None,
+            "radius_km": loc.radius_km if loc is not None else None,
+            "hour": f.hour,
+        }
         if uidx is not None:
-            strategy = "personalized"
-            u = np.array([uidx])
-            w = b.weights
-            scores = (
-                w["als"] * normalize_scores(b.als.score(u))[0]
-                + w["content"] * normalize_scores(b.content.score(u))[0]
-                + w["popularity"] * self._pop
-            )
-            pc = self._content_scores_from_prefs(prefs) if prefs else None
-            if pc is not None:  # explicit preferences refine the learned profile
-                scores = 0.8 * scores + 0.2 * normalize_scores(pc[None, :])[0]
-            seen_row = b.train[uidx]
+            items, values = user_history(b.als, uidx)
+            seen = b.train[uidx]
             if self._blocked is not None:  # dismissed or unsaved: never show again
-                seen_row = seen_row + self._blocked[uidx]
-            liked_cuisines |= {c for i in seen_row.indices for c in self._cuisines[i]}
-        elif prefs is not None and (prefs.cuisines or prefs.liked_items):
-            strategy = "preferences"
-            parts = [0.3 * self._pop]
-            pc = self._content_scores_from_prefs(prefs)
-            if pc is not None:
-                parts.append(0.5 * normalize_scores(pc[None, :])[0])
-            if prefs.liked_items:
-                x = b.als.fold_in(np.array(prefs.liked_items))
-                parts.append(0.2 * normalize_scores((x @ b.als.item_factors_.T)[None, :])[0])
-                liked = prefs.liked_items
-                seen_row = sp.csr_matrix(
-                    (np.ones(len(liked)), ([0] * len(liked), liked)), shape=(1, b.n_items)
-                )
-            scores = np.sum(parts, axis=0)
-        else:
-            strategy = "popular"
-            scores = self._pop.copy()
+                seen = seen + self._blocked[uidx]
+            liked_cuisines |= {c for i in seen.indices for c in self._cuisines[i]}
+            ctx = UserContext(
+                user_idx=uidx,
+                history_items=items,
+                history_weights=np.maximum(values, 0.0),
+                exclude_items=seen.indices,
+                **common,
+            )
+            return ctx, "personalized", liked_cuisines
+        if prefs is not None and (prefs.cuisines or prefs.liked_items):
+            liked = np.array(prefs.liked_items, dtype=np.int64)
+            liked_cuisines |= {c for i in liked for c in self._cuisines[int(i)]}
+            return UserContext(history_items=liked, **common), "preferences", liked_cuisines
+        return UserContext(**common), "popular", liked_cuisines
 
-        if dist is not None:
-            scores = (1 - DISTANCE_WEIGHT) * scores + DISTANCE_WEIGHT * distance_relevance(dist)
-        if f.hour is not None and self._checkins is not None:
-            rel = self._checkins.hour_relevance(f.hour)
-            scores = (1 - TIME_WEIGHT) * scores + TIME_WEIGHT * rel
-
-        pool = MMR_POOL if f.diversity > 0 else f.k
-        idx, sc = top_k(scores[None, :], pool, exclude=seen_row, eligible=eligible)
-        idx, sc = idx[0], sc[0]
-        if f.diversity > 0:
-            valid = idx >= 0
-            order = mmr_rerank(idx[valid], sc[valid], self._cuisine_sets, f.k, lam=1 - f.diversity)
-            lookup = dict(zip(idx[valid].tolist(), sc[valid].tolist(), strict=True))
-            idx, sc = order, np.array([lookup[i] for i in order])
-        idx, sc = idx[: f.k], sc[: f.k]
-        return strategy, self._to_items(idx, sc, dist, strategy, liked_cuisines)
+    def recommend(self, user_id: str, f: RecommendationFilters):
+        eligible, dist = self._eligible(f)
+        ctx, strategy, liked_cuisines = self._context(user_id, f)
+        res = self.hybrid.recommend(ctx, f.k, eligible=eligible, mmr_lambda=1.0 - f.diversity)
+        return strategy, self._to_items(res.items, res.scores, dist, strategy, liked_cuisines)
 
     def recommend_batch(self, user_ids: list[str], k: int) -> dict[str, list[str]]:
-        """Batch inference for known users in one matrix pass (e.g. nightly cache warm-up)."""
+        """Batch inference (e.g. nightly cache warm-up): the same ranking as recommend()."""
         b = self.bundle
-        known = [(u, self.user_index[u]) for u in user_ids if u in self.user_index]
+        ids = b.items["business_id"].to_numpy()
         out: dict[str, list[str]] = {}
-        if known:
-            idx = np.array([i for _, i in known])
-            w = b.weights
-            scores = (
-                w["als"] * normalize_scores(b.als.score(idx))
-                + w["content"] * normalize_scores(b.content.score(idx))
-                + w["popularity"] * self._pop[None, :]
-            )
-            items, _ = top_k(scores, k, exclude=b.train[idx], eligible=self._open)
-            ids = b.items["business_id"].to_numpy()
-            for (u, _), row in zip(known, items, strict=True):
-                out[u] = [str(ids[i]) for i in row if i >= 0]
+        f = RecommendationFilters(k=k)
+        eligible, _ = self._eligible(f)
+        for u in user_ids:
+            if u in self.user_index:
+                ctx, _, _ = self._context(u, f)
+                out[u] = [
+                    str(ids[i]) for i in self.hybrid.recommend(ctx, k, eligible=eligible).items
+                ]
         cold = [u for u in user_ids if u not in out]
         if cold:
             top, _ = top_k(self._pop[None, :], k, eligible=self._open)
-            fallback = [str(b.items["business_id"].iloc[i]) for i in top[0] if i >= 0]
+            fallback = [str(ids[i]) for i in top[0] if i >= 0]
             for u in cold:
                 out[u] = fallback
         return out
@@ -425,45 +440,41 @@ class RecommendationEngine:
     def recommend_profile(self, req: MlRecommendRequest) -> list[tuple[str, float, str]]:
         """Score from a profile sent by the backend (see contract_v1.py).
 
-        Returns (business_id, score, reason) for the top k open, non-excluded places.
-        Location and live business rules are applied by the backend, which over-fetches.
+        Returns (business_id, score, reason) for the top k open, non-excluded places. With
+        `context`, the location drives geographic candidates and distance decay, the radius
+        is a hard filter, the hour feeds time-of-day relevance and diversity turns on MMR.
+        Live business rules (opening status, ...) are re-checked by the backend.
         """
         b = self.bundle
         positives, dismissed = decayed_weights(req.profile.interactions)
         liked = {self.item_index[x]: w for x, w in positives.items() if x in self.item_index}
-
-        toks = preference_tokens(req.profile.cuisines + req.profile.dietary)
-        toks += [f"price={p}" for p in req.profile.price_levels if 1 <= p <= 4]
-        docs = b.content.item_docs
-        parts: list[tuple[float, np.ndarray]] = [(0.3, self._pop)]
-        for i, w in liked.items():  # liked places shape the content profile, by weight
-            toks += docs[i] * max(1, round(w))
-        if toks:
-            prof = b.content.profile_from_tokens(toks)
-            if prof.nnz:
-                parts.append((0.4, normalize_scores(b.content.score_profiles(prof))[0]))
-        if liked:
-            items = np.fromiter(liked.keys(), dtype=np.int64)
-            vals = np.fromiter(liked.values(), dtype=np.float64)
-            x = b.als.fold_in(items, vals)
-            parts.append((0.3, normalize_scores((x @ b.als.item_factors_.T)[None, :])[0]))
-        total = sum(w for w, _ in parts)
-        scores = sum(w * s for w, s in parts) / total
-
+        c = req.context
         eligible = self._open.copy()
-        for x in set(req.exclude_business_ids) | dismissed:
-            i = self.item_index.get(x)
-            if i is not None:
-                eligible[i] = False
-        idx, sc = top_k(scores[None, :], req.k, eligible=eligible)
-        wanted = {c for c in req.profile.cuisines}
-        wanted |= {c for i in liked for c in self._cuisines[i]}
-        strategy = "personalized" if liked else ("preferences" if toks else "popular")
+        excluded = [
+            self.item_index[x]
+            for x in set(req.exclude_business_ids) | dismissed
+            if x in self.item_index
+        ]
+        ctx = UserContext(
+            history_items=np.fromiter(liked.keys(), dtype=np.int64, count=len(liked)),
+            history_weights=np.fromiter(liked.values(), dtype=np.float64, count=len(liked)),
+            cuisines=list(req.profile.cuisines),
+            price_levels=[p for p in req.profile.price_levels if 1 <= p <= 4],
+            extra_tokens=list(req.profile.dietary),
+            location=c.location if c is not None else None,  # radius is applied by the engine
+            radius_km=c.radius_km if c is not None else None,
+            hour=c.hour if c is not None else None,
+            exclude_items=np.array(excluded, dtype=np.int64),
+        )
+        lam = 1.0 - (c.diversity if c is not None else 0.0)
+        res = self.hybrid.recommend(ctx, req.k, eligible=eligible, mmr_lambda=lam)
+        wanted = set(req.profile.cuisines) | {c_ for i in liked for c_ in self._cuisines[i]}
+        has_tokens = bool(req.profile.cuisines or req.profile.price_levels or req.profile.dietary)
+        strategy = "personalized" if liked else ("preferences" if has_tokens else "popular")
         ids = b.items["business_id"].to_numpy()
         return [
             (str(ids[i]), round(float(s), 6), self._reasons(int(i), strategy, wanted)[0])
-            for i, s in zip(idx[0], sc[0], strict=True)
-            if i >= 0
+            for i, s in zip(res.items, res.scores, strict=True)
         ]
 
     def similar_ids(self, business_id: str, k: int) -> list[tuple[str, float, str]]:
