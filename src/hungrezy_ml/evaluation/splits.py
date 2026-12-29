@@ -66,6 +66,65 @@ def temporal_split(
     )
 
 
+def per_user_temporal_split(
+    interactions: pd.DataFrame,
+    *,
+    val_n: int = 1,
+    test_n: int = 1,
+    min_train: int = 1,
+    user_col: str = "user_id",
+    time_col: str = "first_ts",
+) -> TemporalSplit:
+    """Leave-last-out per user: each user's last `test_n` interactions are test, the
+    `val_n` before them validation, the rest train. Users with fewer than
+    min_train + val_n + test_n interactions stay entirely in train.
+
+    Every user is evaluated (good for per-user metrics), and each user's own timeline is
+    respected. But the cutoffs differ per user, so GLOBAL time is not respected: one
+    user's training data can be later than another user's test data. Popularity and
+    co-occurrence models then learn from the future (see `future_leakage`). t1 / t2
+    are reported as the earliest validation and test timestamps.
+    """
+    if val_n < 0 or test_n < 1 or min_train < 1:
+        raise ValueError("need val_n >= 0, test_n >= 1 and min_train >= 1")
+    if interactions.empty:
+        raise ValueError("no interactions to split")
+    df = interactions.sort_values([user_col, time_col], kind="stable").reset_index(drop=True)
+    size = df.groupby(user_col)[time_col].transform("size")
+    # position from the END of each user's timeline: 0 = last interaction
+    from_end = df.groupby(user_col).cumcount(ascending=False)
+    eligible = size >= min_train + val_n + test_n
+    is_test = eligible & (from_end < test_n)
+    is_val = eligible & (from_end >= test_n) & (from_end < test_n + val_n)
+    train, val, test = df[~is_test & ~is_val], df[is_val], df[is_test]
+    if test.empty:
+        raise ValueError("no user has enough interactions for a per-user split")
+    t1 = val[time_col].min() if not val.empty else test[time_col].min()
+    return TemporalSplit(
+        train=train.reset_index(drop=True),
+        val=val.reset_index(drop=True),
+        test=test.reset_index(drop=True),
+        t1=t1,
+        t2=test[time_col].min(),
+    )
+
+
+def future_leakage(split: TemporalSplit, time_col: str = "first_ts") -> dict[str, float]:
+    """How much of TRAIN happens after evaluation has started.
+
+    share_after_test_start: train rows later than the earliest test row (0 for a global split)
+    share_after_median_test: train rows later than the median test timestamp
+    """
+    tr = split.train[time_col]
+    te = split.test[time_col]
+    if tr.empty or te.empty:
+        return {"share_after_test_start": 0.0, "share_after_median_test": 0.0}
+    return {
+        "share_after_test_start": float((tr > te.min()).mean()),
+        "share_after_median_test": float((tr > te.median()).mean()),
+    }
+
+
 @dataclass
 class EvalPartition:
     warm: pd.DataFrame  # user and item both known in train: CF can score these
