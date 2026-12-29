@@ -6,10 +6,10 @@ ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PROJECT_ENVIRONMENT=/opt/venv
 WORKDIR /app
 # Dependencies first (cached layer), project code second.
 COPY pyproject.toml uv.lock ./
-RUN uv sync --frozen --no-dev --no-group notebooks --no-install-project
+RUN uv sync --frozen --no-dev --no-group notebooks --no-group tracking --no-install-project
 COPY src ./src
 COPY README.md ./
-RUN uv sync --frozen --no-dev --no-group notebooks
+RUN uv sync --frozen --no-dev --no-group notebooks --no-group tracking
 
 FROM python:3.12-slim
 # libgomp: OpenMP runtime needed by LightGBM and implicit.

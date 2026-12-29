@@ -34,9 +34,14 @@ notebooks = [
     "jupyterlab>=4.3",
     "ipykernel>=6.29",
 ]
+tracking = [
+    "alembic>=1.20.1",
+    "mlflow-skinny>=3",
+    "sqlalchemy>=2.1.10",
+]
 
 [tool.uv]
-default-groups = ["dev", "notebooks"]
+default-groups = ["dev", "notebooks", "tracking"]
 
 [build-system]
 requires = ["hatchling"]

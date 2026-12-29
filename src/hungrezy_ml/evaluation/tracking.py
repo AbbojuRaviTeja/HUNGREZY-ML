@@ -3,7 +3,8 @@
 Each run records: parameters, metrics, the dataset fingerprint (hash of the processed
 files' manifest/report), the git commit, and the time. That makes every reported number
 reproducible and traceable. If MLflow is installed and `HUNGREZY_MLFLOW=1` is set, runs are
-also logged to MLflow (installed in Phase 11; kept optional to keep the core light).
+also logged to the active MLflow run store. The ranking study logs full runs (configs and
+model artifacts included) through `mlflow_tracking.MlflowTracker`.
 """
 
 from __future__ import annotations

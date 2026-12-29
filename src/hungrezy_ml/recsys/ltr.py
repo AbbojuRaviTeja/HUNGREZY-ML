@@ -78,7 +78,14 @@ def build_ltr_frame(
 
 
 class LambdaRankRanker:
-    """Thin, reproducible wrapper around lightgbm.LGBMRanker."""
+    """Thin, reproducible wrapper around lightgbm.LGBMRanker.
+
+    Query groups: LambdaRank compares candidates only WITHIN a query, so every query's rows
+    must be contiguous. A query is one recommendation request: by default one user
+    (`group_col="user_idx"`); pass a request id column when a user has several requests.
+    Labels may be graded (0, 1, 2, ...); LightGBM's default label gain is 2^label - 1, the
+    same gain as the exponential DCG used to evaluate.
+    """
 
     def __init__(
         self,
@@ -88,7 +95,11 @@ class LambdaRankRanker:
         num_leaves: int = 31,
         min_child_samples: int = 20,
         seed: int = 0,
+        group_col: str = "user_idx",
+        eval_at: int = 10,
     ) -> None:
+        self.group_col = group_col
+        self.eval_at = eval_at
         self.params = {
             "objective": "lambdarank",
             "n_estimators": n_estimators,
@@ -102,20 +113,43 @@ class LambdaRankRanker:
             "verbose": -1,
         }
 
-    @staticmethod
-    def _groups(frame: pd.DataFrame) -> np.ndarray:
-        if not frame["user_idx"].is_monotonic_increasing:
-            raise ValueError("frame must be sorted by user_idx (a query's rows must be contiguous)")
-        return frame.groupby("user_idx", sort=False).size().to_numpy()
+    def _groups(self, frame: pd.DataFrame) -> np.ndarray:
+        g = frame[self.group_col]
+        if not g.is_monotonic_increasing:
+            raise ValueError(
+                f"frame must be sorted by {self.group_col} (a query's rows must be contiguous)"
+            )
+        return g.groupby(g, sort=False).size().to_numpy()
 
-    def fit(self, frame: pd.DataFrame, feature_cols: list[str]) -> LambdaRankRanker:
+    def fit(
+        self,
+        frame: pd.DataFrame,
+        feature_cols: list[str],
+        *,
+        eval_frame: pd.DataFrame | None = None,
+        early_stopping_rounds: int | None = None,
+    ) -> LambdaRankRanker:
+        """With `eval_frame` and `early_stopping_rounds`, boosting stops once NDCG@eval_at on
+        the eval queries has not improved for that many rounds (`best_iteration_`)."""
         import lightgbm as lgb
 
         if "label" not in frame:
             raise ValueError("frame has no label column")
         self.feature_cols_ = list(feature_cols)
         self.model_ = lgb.LGBMRanker(**self.params)
-        self.model_.fit(frame[self.feature_cols_], frame["label"], group=self._groups(frame))
+        kw: dict = {}
+        if eval_frame is not None:
+            if "label" not in eval_frame:
+                raise ValueError("eval_frame has no label column")
+            kw["eval_X"] = (eval_frame[self.feature_cols_],)
+            kw["eval_y"] = (eval_frame["label"],)
+            kw["eval_group"] = [self._groups(eval_frame)]
+            kw["eval_at"] = [self.eval_at]
+            if early_stopping_rounds:
+                kw["callbacks"] = [lgb.early_stopping(early_stopping_rounds, verbose=False)]
+        self.model_.fit(frame[self.feature_cols_], frame["label"], group=self._groups(frame), **kw)
+        best = getattr(self.model_, "best_iteration_", None)
+        self.best_iteration_ = int(best) if best else int(self.params["n_estimators"])
         return self
 
     def predict(self, frame: pd.DataFrame) -> np.ndarray:
@@ -132,7 +166,7 @@ class LambdaRankRanker:
         """Top-k item indices per user, ordered by the ranker's score."""
         scored = frame.assign(_s=self.predict(frame))
         out = {}
-        for u, g in scored.groupby("user_idx", sort=False):
+        for u, g in scored.groupby(self.group_col, sort=False):
             g = g.sort_values(["_s", "item_idx"], ascending=[False, True])
             out[int(u)] = g["item_idx"].to_numpy()[:k]
         return out

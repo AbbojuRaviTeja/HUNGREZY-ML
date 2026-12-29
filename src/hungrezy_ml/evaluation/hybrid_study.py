@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -215,7 +215,63 @@ def _per_user_ndcg(recs: np.ndarray, relevant: list[np.ndarray], n_items: int, k
     return M.per_user_metrics(recs, rel.tocsr(), k)["ndcg"]
 
 
-def run_study(
+@dataclass
+class StudySetting:
+    """Everything fitted on TRAIN plus the candidate pools: shared by the hybrid and ranking
+    studies, so both rank exactly the same candidates for exactly the same users."""
+
+    split: Any
+    train_df: Any
+    item_ids: Any
+    enc: Any
+    n_items: Any
+    explicit: Any
+    positives: Any
+    rest: Any
+    tags: Any
+    lat: Any
+    lon: Any
+    content: Any
+    knn: Any
+    als: Any
+    pop: Any
+    n_rev: Any
+    train_stars: Any
+    rating: Any
+    homes: Any
+    distance_fit: Any
+    tau_km: Any
+    scorers: Any
+    names: Any
+    sim_kw: Any
+    base: Any
+    make: Any
+    seen: Any
+    pos_tr: Any
+    hist: Any
+    context: Any
+    val_pos: Any
+    test_pos: Any
+    val_users: Any
+    test_users: Any
+    val_ctx: Any
+    test_ctx: Any
+    val_rel: Any
+    test_rel: Any
+    val_seen: Any
+    master: Any
+    val_pools: Any
+    test_pools: Any
+    geo_j: Any
+    with_geo: Any
+    rank_all: Any
+    rng: Any
+    refs: Any
+    k: Any
+    seed: Any
+
+
+def build_setting(
     interactions: pd.DataFrame,
     restaurants: pd.DataFrame,
     onboarding: pd.DataFrame | None = None,
@@ -223,11 +279,10 @@ def run_study(
     k: int = 10,
     factors: int = 32,
     candidates_per_source: int = 100,
-    grid_step: float = 0.1,
     min_user: int = 3,
     min_item: int = 3,
     seed: int = 0,
-) -> dict[str, Any]:
+) -> StudySetting:
     split = temporal_split(interactions)
     train_df = filter_train(split.train, min_user=min_user, min_item=min_item)
     # Catalogue = every restaurant, so places opened after t1 can still be recommended.
@@ -393,6 +448,112 @@ def run_study(
         vals = [v[np.isfinite(v)] for v in vals if v is not None]
         if vals and sum(v.size for v in vals):
             refs[name] = PercentileNormalizer(seed=seed).fit(np.concatenate(vals))
+
+    return StudySetting(
+        split=split,
+        train_df=train_df,
+        item_ids=item_ids,
+        enc=enc,
+        n_items=n_items,
+        explicit=explicit,
+        positives=positives,
+        rest=rest,
+        tags=tags,
+        lat=lat,
+        lon=lon,
+        content=content,
+        knn=knn,
+        als=als,
+        pop=pop,
+        n_rev=n_rev,
+        train_stars=train_stars,
+        rating=rating,
+        homes=homes,
+        distance_fit=distance_fit,
+        tau_km=tau_km,
+        scorers=scorers,
+        names=names,
+        sim_kw=sim_kw,
+        base=base,
+        make=make,
+        seen=seen,
+        pos_tr=pos_tr,
+        hist=hist,
+        context=context,
+        val_pos=val_pos,
+        test_pos=test_pos,
+        val_users=val_users,
+        test_users=test_users,
+        val_ctx=val_ctx,
+        test_ctx=test_ctx,
+        val_rel=val_rel,
+        test_rel=test_rel,
+        val_seen=val_seen,
+        master=master,
+        val_pools=val_pools,
+        test_pools=test_pools,
+        geo_j=geo_j,
+        with_geo=with_geo,
+        rank_all=rank_all,
+        rng=rng,
+        refs=refs,
+        k=k,
+        seed=seed,
+    )
+
+
+def run_study(
+    interactions: pd.DataFrame,
+    restaurants: pd.DataFrame,
+    onboarding: pd.DataFrame | None = None,
+    *,
+    k: int = 10,
+    factors: int = 32,
+    candidates_per_source: int = 100,
+    grid_step: float = 0.1,
+    min_user: int = 3,
+    min_item: int = 3,
+    seed: int = 0,
+) -> dict[str, Any]:
+    st = build_setting(
+        interactions,
+        restaurants,
+        onboarding,
+        k=k,
+        factors=factors,
+        candidates_per_source=candidates_per_source,
+        min_user=min_user,
+        min_item=min_item,
+        seed=seed,
+    )
+    split = st.split
+    item_ids = st.item_ids
+    enc = st.enc
+    n_items = st.n_items
+    tags = st.tags
+    lat = st.lat
+    lon = st.lon
+    n_rev = st.n_rev
+    distance_fit = st.distance_fit
+    tau_km = st.tau_km
+    scorers = st.scorers
+    base = st.base
+    make = st.make
+    seen = st.seen
+    pos_tr = st.pos_tr
+    context = st.context
+    test_pos = st.test_pos
+    test_users = st.test_users
+    val_ctx = st.val_ctx
+    test_ctx = st.test_ctx
+    val_rel = st.val_rel
+    test_rel = st.test_rel
+    val_pools = st.val_pools
+    test_pools = st.test_pools
+    with_geo = st.with_geo
+    rank_all = st.rank_all
+    rng = st.rng
+    refs = st.refs
 
     # ---------------------------------------------- 2. normalisation x missing policy
     tuned: dict[str, dict] = {}
