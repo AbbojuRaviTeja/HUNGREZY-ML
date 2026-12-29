@@ -56,6 +56,7 @@ See [docs/data_dictionary.md](docs/data_dictionary.md) for every column and tran
 ```bash
 uv run python -m hungrezy_ml.evaluation.run                 # offline comparison of all models
 uv run python -m hungrezy_ml.evaluation.cf_study            # KNN variants vs content-based (--synthetic for a demo)
+uv run python -m hungrezy_ml.evaluation.mf_study            # MF / SVD / ALS / BPR comparison, curves, embeddings
 uv run python -m hungrezy_ml.nlp.sentiment                  # review aspect sentiment (optional)
 uv run python -m hungrezy_ml.service.bundle --signals       # train and save a serving bundle
 uv run python -m hungrezy_ml.pipeline.retrain               # retrain + promotion gate
@@ -116,6 +117,7 @@ the real Yelp data yet**, so there are no real accuracy numbers.
 | Environment, ingest, cleaning, validation, data dictionary | Tested |
 | EDA report | Tested; not yet run on real data |
 | Baselines, content-based, KNN, matrix factorisation, ALS, BPR | Tested |
+| Gradient-descent MF with early stopping, SVD imputation, embedding export | Tested; math in `docs/matrix_factorization.md` |
 | Hybrid, learning to rank, location and diversity re-ranking | Tested |
 | Offline evaluation (temporal splits, ranking metrics, bootstrap) | Tested |
 | FastAPI service, model bundles, Docker image, CI | Tested; CI green |
