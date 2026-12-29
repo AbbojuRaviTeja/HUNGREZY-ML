@@ -20,6 +20,10 @@ data/processed/*
 !data/**/.gitkeep
 models/*
 !models/.gitkeep
+reports/*
+!reports/figures/
+reports/figures/*
+!reports/figures/.gitkeep
 mlruns/
 mlartifacts/
 
