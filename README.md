@@ -95,6 +95,9 @@ requires the token and turns rate limiting on.
 
 ```bash
 uv run pytest                # run the tests
+uv run pytest --cov=hungrezy_ml            # with coverage (CI requires >= 90%)
+uv run --group load python scripts/benchmark.py  # Locust load test -> reports/benchmark/
+uv run python scripts/export_openapi.py     # regenerate docs/openapi.json
 uv run ruff check .          # lint
 uv run ruff format .         # format
 uv run jupyter lab           # notebooks
@@ -129,6 +132,7 @@ the real Yelp data yet**, so there are no real accuracy numbers.
 | Offline evaluation (global and per-user temporal splits, graded ranking metrics, coverage, popularity bias, RMSE/MAE, bootstrap) | Tested |
 | FastAPI service: model registry with compatibility checks, staged inference pipeline, response cache (memory/Redis), auth, rate limiting, timeouts, structured logs | Tested, including a real uvicorn process over HTTP; design in `docs/api.md` |
 | Prometheus metrics, gated retraining | Tested |
+| Reliability: data tests, randomised ML behaviour tests, API failure modes, reproducibility, coverage (94%), Locust benchmark | Release candidate 1.0.0rc1; see `docs/reliability_report.md` |
 | Tips, check-ins and app events as model signals | Tested |
 | Review aspect sentiment, semantic search, explanations | Tested; no PyTorch models yet |
 | Sentence-transformer embeddings | Not started (needs PyTorch, about 2-3 GB) |
