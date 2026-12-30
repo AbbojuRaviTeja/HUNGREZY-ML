@@ -19,11 +19,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgomp1 \
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /app/src /app/src
 ENV PATH=/opt/venv/bin:$PATH PYTHONUNBUFFERED=1 HUNGREZY_ROOT=/app HUNGREZY_MODEL_DIR=/models \
-    OPENBLAS_NUM_THREADS=1
+    OPENBLAS_NUM_THREADS=1 HUNGREZY_ENV=production HUNGREZY_LOG_JSON=true
+# HUNGREZY_SERVICE_TOKEN must be supplied at run time (docker run -e ...); production refuses
+# to start without it. Set HUNGREZY_REDIS_URL to share the response cache between replicas.
 WORKDIR /app
 RUN touch /app/pyproject.toml && mkdir -p /models && chown app /models
 USER app
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
-CMD ["uvicorn", "hungrezy_ml.service.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "hungrezy_ml.service.app:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]

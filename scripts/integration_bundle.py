@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 
-from hungrezy_ml.service.bundle import build_bundle, save_bundle
+from hungrezy_ml.service.model_registry.bundle import build_bundle, save_bundle
 from test_service import synthetic_data
 
 if __name__ == "__main__":

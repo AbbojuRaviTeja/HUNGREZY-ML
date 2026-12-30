@@ -6,15 +6,15 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hungrezy_ml.service.app import create_app
-from hungrezy_ml.service.bundle import (
+from hungrezy_ml.service.model_registry.bundle import (
     BundleIntegrityError,
     build_bundle,
     latest_version,
     load_bundle,
     save_bundle,
 )
-from hungrezy_ml.service.engine import RecommendationEngine
-from hungrezy_ml.service.schemas import PreferenceUpdate, RecommendationFilters
+from hungrezy_ml.service.schemas.common import PreferenceUpdate, RecommendationFilters
+from hungrezy_ml.service.services.engine import RecommendationEngine
 from recsys_helpers import clustered_matrix
 
 CLOSED = "b7"
@@ -292,7 +292,7 @@ def test_default_versions_are_unique_and_time_sorted():
 
 def test_versions_stay_ordered_even_within_one_clock_tick():
     # Regression: Windows clocks tick in steps of milliseconds; names must still sort.
-    from hungrezy_ml.service.bundle import new_version
+    from hungrezy_ml.service.model_registry.bundle import new_version
 
     names = [new_version() for _ in range(5_000)]
     assert names == sorted(names) and len(set(names)) == len(names)

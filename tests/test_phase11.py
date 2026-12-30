@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 from hungrezy_ml.config import ProjectPaths
 from hungrezy_ml.pipeline.retrain import retrain
 from hungrezy_ml.service.app import create_app
-from hungrezy_ml.service.bundle import build_bundle, latest_version, load_bundle
-from hungrezy_ml.service.engine import RecommendationEngine
+from hungrezy_ml.service.model_registry.bundle import build_bundle, latest_version, load_bundle
+from hungrezy_ml.service.services.engine import RecommendationEngine
 from recsys_helpers import clustered_matrix
 from test_service import synthetic_data
 

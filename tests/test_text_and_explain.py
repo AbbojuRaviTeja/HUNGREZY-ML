@@ -14,9 +14,9 @@ from hungrezy_ml.nlp.sentiment import (
 from hungrezy_ml.recsys.explain import als_contributions, aspect_highlights, aspect_means
 from hungrezy_ml.recsys.mf import ALSRecommender
 from hungrezy_ml.service.app import create_app
-from hungrezy_ml.service.bundle import build_bundle
-from hungrezy_ml.service.engine import RecommendationEngine
-from hungrezy_ml.service.schemas import RecommendationFilters
+from hungrezy_ml.service.model_registry.bundle import build_bundle
+from hungrezy_ml.service.schemas.common import RecommendationFilters
+from hungrezy_ml.service.services.engine import RecommendationEngine
 from test_service import synthetic_data
 
 # ---------------------------------------------------------------- sentiment

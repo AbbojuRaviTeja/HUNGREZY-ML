@@ -45,7 +45,7 @@ from hungrezy_ml.recsys.signals import (
     collect_events,
     extend_encoder,
 )
-from hungrezy_ml.service.bundle import build_bundle, latest_version, save_bundle
+from hungrezy_ml.service.model_registry.bundle import build_bundle, latest_version, save_bundle
 
 log = logging.getLogger(__name__)
 

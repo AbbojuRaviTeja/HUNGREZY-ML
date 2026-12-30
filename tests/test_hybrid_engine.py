@@ -55,8 +55,9 @@ from hungrezy_ml.recsys.normalization import (
     rank_normalize,
 )
 from hungrezy_ml.service.app import create_app
-from hungrezy_ml.service.bundle import build_bundle
-from hungrezy_ml.service.engine import RecommendationEngine
+from hungrezy_ml.service.model_registry.bundle import build_bundle
+from hungrezy_ml.service.schemas.common import RecommendationFilters
+from hungrezy_ml.service.services.engine import RecommendationEngine
 from test_service import CLOSED, synthetic_data
 
 NAN = np.nan
@@ -611,9 +612,7 @@ def test_bundle_without_cf_source_still_serves():
     bundle.knn = None  # a bundle saved before the hybrid engine existed
     eng = RecommendationEngine(bundle)
     assert "cf" not in eng.hybrid.scorers
-    strategy, items = eng.recommend(
-        "u0", __import__("hungrezy_ml.service.schemas", fromlist=["x"]).RecommendationFilters(k=3)
-    )
+    strategy, items = eng.recommend("u0", RecommendationFilters(k=3))
     assert strategy == "personalized" and len(items) == 3
 
 

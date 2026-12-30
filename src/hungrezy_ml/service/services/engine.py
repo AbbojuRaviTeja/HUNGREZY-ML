@@ -1,6 +1,12 @@
 """Inference engine: turns a request into ranked restaurants. No HTTP code here, so it can
 be tested directly and reused by batch jobs.
 
+Built from parts: repositories/catalog.py (restaurant metadata and hard filters),
+repositories/profiles.py (pushed onboarding preferences), recommenders/sources.py
+(candidate sources from the bundle's models) and ranking/rankers.py (hybrid, content,
+collaborative and the production ranker). services/pipeline.py drives the newer
+/recommendations/* routes through the same parts.
+
 Every list (known Yelp user, onboarding-only user, app profile from the backend) is
 ranked by ONE hybrid engine (recsys/hybrid_engine.py): content, item-based CF, ALS,
 popularity and geographic candidates are merged, normalised and blended with the
@@ -18,31 +24,12 @@ the requested cuisines, explicitly excluded, or already visited.
 
 from __future__ import annotations
 
-import threading
-from dataclasses import dataclass, field
-
 import numpy as np
 import scipy.sparse as sp
 
 from hungrezy_ml.recsys.base import top_k
-from hungrezy_ml.recsys.candidates import (
-    CollaborativeSource,
-    ContentSource,
-    CuisineFeature,
-    GeoSource,
-    MatrixFactorizationSource,
-    PopularitySource,
-    PriceFeature,
-    RatingFeature,
-    TimeFeature,
-    UserContext,
-)
-from hungrezy_ml.recsys.context import (
-    DEFAULT_TAU_KM,
-    distance_relevance,
-    haversine_km,
-    rating_score,
-)
+from hungrezy_ml.recsys.candidates import UserContext
+from hungrezy_ml.recsys.context import distance_relevance, haversine_km
 from hungrezy_ml.recsys.explain import (
     ASPECT_PHRASES,
     als_contributions,
@@ -51,10 +38,13 @@ from hungrezy_ml.recsys.explain import (
     user_history,
 )
 from hungrezy_ml.recsys.hybrid import normalize_scores
-from hungrezy_ml.recsys.hybrid_engine import HybridConfig, HybridRecommender
-from hungrezy_ml.service.bundle import ModelBundle
-from hungrezy_ml.service.contract_v1 import MlRecommendRequest, decayed_weights
-from hungrezy_ml.service.schemas import (
+from hungrezy_ml.service.core.errors import UnknownCuisineError, UnknownRestaurantError
+from hungrezy_ml.service.model_registry.bundle import ModelBundle
+from hungrezy_ml.service.ranking.rankers import build_rankers
+from hungrezy_ml.service.recommenders.sources import build_sources, popularity_signal
+from hungrezy_ml.service.repositories.catalog import RestaurantCatalog
+from hungrezy_ml.service.repositories.profiles import PreferenceStore, UserPreferences
+from hungrezy_ml.service.schemas.common import (
     ExplanationReason,
     ExplanationResponse,
     PreferenceAck,
@@ -62,81 +52,32 @@ from hungrezy_ml.service.schemas import (
     RecommendationFilters,
     RecommendedRestaurant,
 )
+from hungrezy_ml.service.schemas.contract_v1 import MlRecommendRequest, decayed_weights
 
 DISTANCE_WEIGHT = 0.2  # for popularity-only lists (cuisine pages, search)
-CHECKIN_POP_WEIGHT = 0.3  # share of visit popularity in the popularity signal
 
-
-class UnknownRestaurantError(KeyError):
-    pass
-
-
-@dataclass
-class UserPreferences:
-    cuisines: list[str] = field(default_factory=list)
-    price_range: int | None = None
-    liked_items: list[int] = field(default_factory=list)
+__all__ = ["RecommendationEngine", "UnknownRestaurantError", "UserPreferences"]
 
 
 class RecommendationEngine:
     def __init__(self, bundle: ModelBundle) -> None:
         self.bundle = bundle
+        self.catalog = c = RestaurantCatalog(bundle.items)
         self.user_index = {u: i for i, u in enumerate(bundle.user_ids)}
-        self.item_index = {b: i for i, b in enumerate(bundle.items["business_id"])}
-        items = bundle.items
-        self._lat = items["latitude"].to_numpy(dtype=np.float64)
-        self._lon = items["longitude"].to_numpy(dtype=np.float64)
-        price = items["price_range"].astype("Float64")
-        self._price = price.to_numpy(dtype=np.float64, na_value=np.nan)
-        self._open = items["is_open"].fillna(0).to_numpy() == 1
-        self._cuisines = [list(c) if c is not None else [] for c in items["cuisines"]]
-        self._cuisine_sets = [{c.lower() for c in cs} for cs in self._cuisines]
-        self._pop = normalize_scores(bundle.popularity.score(np.array([0]))[:1])[0]
-        ck = getattr(bundle, "checkins", None)
-        self._checkins = ck
-        if ck is not None and ck.n_checkins > 0:
-            # Ratings say how good a place is (by a vocal minority); check-ins say how many
-            # actually go. log1p because visit counts are heavy-tailed.
-            visits = normalize_scores(np.log1p(ck.popularity)[None, :])[0]
-            self._pop = (1 - CHECKIN_POP_WEIGHT) * self._pop + CHECKIN_POP_WEIGHT * visits
+        self.item_index = c.index
+        # Short aliases used throughout (same arrays as the catalogue's, not copies).
+        self._lat, self._lon, self._price, self._open = c.lat, c.lon, c.price, c.is_open
+        self._cuisines, self._cuisine_sets = c.cuisines, c.cuisine_sets
+        self._pop = popularity_signal(bundle)
+        self._checkins = getattr(bundle, "checkins", None)
         self._blocked = getattr(bundle, "blocked", None)
         self._semantic = getattr(bundle, "semantic", None)
         self._sentiment = getattr(bundle, "sentiment", None)
         self._aspect_means = aspect_means(self._sentiment) if self._sentiment is not None else {}
-        self._prefs: dict[str, UserPreferences] = {}
-        self._lock = threading.Lock()  # preference writes may come from concurrent requests
-        self.hybrid = self._build_hybrid()
-
-    def _build_hybrid(self) -> HybridRecommender:
-        b = self.bundle
-        tau = float(b.params.get("tau_km", DEFAULT_TAU_KM)) if b.params else DEFAULT_TAU_KM
-        stars = b.items["stars"].astype("Float64").to_numpy(dtype=np.float64, na_value=np.nan)
-        reviews = b.items["review_count"].astype("Float64").to_numpy(dtype=np.float64, na_value=0)
-        scorers = [
-            ContentSource(b.content),
-            MatrixFactorizationSource(b.als),
-            PopularitySource(self._pop),
-            GeoSource(self._lat, self._lon, tau_km=tau),
-            PriceFeature(self._price),
-            CuisineFeature(self._cuisine_sets),
-            RatingFeature(rating_score(stars, reviews)),
-            TimeFeature(self._checkins),
-        ]
-        knn = getattr(b, "knn", None)
-        if knn is not None:  # bundles saved before Phase 7 have no CF source
-            scorers.append(CollaborativeSource(knn))
-        cfg = getattr(b, "hybrid", None)
-        config = HybridConfig(**cfg) if cfg else HybridConfig()
-        return HybridRecommender(
-            {sc.name: sc for sc in scorers},
-            config,
-            n_items=b.n_items,
-            item_tags=self._cuisine_sets,
-            item_factors=b.als.item_factors_,
-            lat=self._lat,
-            lon=self._lon,
-            names=b.items["name"].tolist(),
-        )
+        self.preferences = PreferenceStore()
+        self.scorers = build_sources(bundle, c, self._pop)
+        self.rankers = build_rankers(bundle, c, self.scorers)
+        self.hybrid = self.rankers["hybrid"]
 
     # ------------------------------------------------------------------ helpers
 
@@ -145,21 +86,15 @@ class RecommendationEngine:
         return self.bundle.version
 
     def _eligible(self, f: RecommendationFilters) -> tuple[np.ndarray, np.ndarray | None]:
-        mask = np.ones(self.bundle.n_items, dtype=bool) if f.include_closed else self._open.copy()
-        dist = None
-        if f.location is not None:
-            dist = haversine_km(f.location.latitude, f.location.longitude, self._lat, self._lon)
-            mask &= dist <= f.location.radius_km
-        if f.max_price is not None:
-            mask &= ~(self._price > f.max_price)  # unknown price is allowed through
-        if f.cuisines:
-            wanted = {c.lower() for c in f.cuisines}
-            mask &= np.array([bool(s & wanted) for s in self._cuisine_sets])
-        for b in f.exclude_business_ids:
-            i = self.item_index.get(b)
-            if i is not None:
-                mask[i] = False
-        return mask, dist
+        loc = f.location
+        return self.catalog.eligible(
+            include_closed=f.include_closed,
+            location=(loc.latitude, loc.longitude) if loc is not None else None,
+            radius_km=loc.radius_km if loc is not None else None,
+            max_price=f.max_price,
+            cuisines=f.cuisines,
+            exclude=f.exclude_business_ids,
+        )
 
     def _reasons(self, item: int, strategy: str, liked_cuisines: set[str]) -> list[str]:
         shared = sorted(set(self._cuisines[item]) & liked_cuisines)
@@ -200,7 +135,7 @@ class RecommendationEngine:
         """UserContext for a Yelp-trained or onboarding-only user, plus strategy and cuisines."""
         b = self.bundle
         uidx = self.user_index.get(user_id)
-        prefs = self._prefs.get(user_id)
+        prefs = self.preferences.get(user_id)
         liked_cuisines: set[str] = set(prefs.cuisines) if prefs else set()
         loc = f.location
         common = {
@@ -287,7 +222,7 @@ class RecommendationEngine:
         sim = self.bundle.cuisine_sim
         match = {c.lower(): c for c in sim.index}.get(cuisine.lower())
         if match is None:
-            raise KeyError(cuisine)
+            raise UnknownCuisineError("unknown cuisine")
         row = sim.loc[match].drop(match)
         row = row[row > 0].sort_values(ascending=False).head(k)
         return [(str(c), float(v)) for c, v in row.items()]
@@ -301,8 +236,7 @@ class RecommendationEngine:
             price_range=upd.price_range,
             liked_items=sorted({self.item_index[b] for b in known}),
         )
-        with self._lock:
-            self._prefs[user_id] = prefs
+        self.preferences.put(user_id, prefs)
         return PreferenceAck(
             user_id=user_id,
             cuisines=prefs.cuisines,
@@ -415,7 +349,7 @@ class RecommendationEngine:
     ) -> ExplanationResponse:
         item = self._item(business_id)
         uidx = self.user_index.get(user_id)
-        prefs = self._prefs.get(user_id)
+        prefs = self.preferences.get(user_id)
         liked_cuisines = set(prefs.cuisines) if prefs else set()
         if uidx is not None:
             hist_items, hist_values = user_history(self.bundle.als, uidx)

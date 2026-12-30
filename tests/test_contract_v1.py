@@ -6,9 +6,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from hungrezy_ml.service.app import create_app
-from hungrezy_ml.service.bundle import build_bundle
-from hungrezy_ml.service.contract_v1 import HALF_LIFE_DAYS, MlInteraction, decayed_weights
-from hungrezy_ml.service.engine import RecommendationEngine
+from hungrezy_ml.service.model_registry.bundle import build_bundle
+from hungrezy_ml.service.schemas.contract_v1 import HALF_LIFE_DAYS, MlInteraction, decayed_weights
+from hungrezy_ml.service.services.engine import RecommendationEngine
 from test_service import CLOSED, synthetic_data
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
