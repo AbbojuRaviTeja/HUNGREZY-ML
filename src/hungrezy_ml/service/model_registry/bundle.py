@@ -158,6 +158,36 @@ def new_version() -> str:
     return f"v{stamp:%Y%m%d%H%M%S%f}-{uuid.uuid4().hex[:6]}"
 
 
+def data_fingerprint(*frames: pd.DataFrame | None) -> str:
+    """Content hash of the training data (row order and column order ignored).
+
+    Recorded in every bundle's metadata so a model can be traced to the exact data that
+    trained it, wherever the parquet files live.
+    """
+    h = hashlib.sha256()
+    for f in frames:
+        if f is None:
+            h.update(b"<none>")
+            continue
+        cols = sorted(map(str, f.columns))
+        g = f.copy()
+        g.columns = list(map(str, g.columns))
+        g = g[cols]
+        for c in cols:  # unhashable cells (lists, dicts) as canonical text
+            if g[c].dtype == object:
+                g[c] = g[c].map(
+                    lambda v: (
+                        json.dumps(v, sort_keys=True, default=str)
+                        if isinstance(v, (list, dict, tuple, set, np.ndarray))
+                        else v
+                    )
+                )
+        rows = np.sort(pd.util.hash_pandas_object(g, index=False).to_numpy())
+        h.update(json.dumps(cols).encode())
+        h.update(rows.tobytes())
+    return h.hexdigest()[:16]
+
+
 def build_bundle(
     interactions: pd.DataFrame,
     restaurants: pd.DataFrame,
@@ -265,7 +295,8 @@ def build_bundle(
         weights=weights or dict(DEFAULT_WEIGHTS),
         params=params,
         metrics=metrics or {},
-        dataset_fingerprint=dataset_fingerprint,
+        dataset_fingerprint=dataset_fingerprint
+        or data_fingerprint(interactions, restaurants, implicit_events, app_events, checkins),
         blocked=blocked,
         checkins=checkin_features(checkins, item_ids) if checkins is not None else None,
         semantic=semantic,
@@ -360,4 +391,12 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-__all__ = ["ModelBundle", "build_bundle", "latest_version", "load_bundle", "np", "save_bundle"]
+__all__ = [
+    "ModelBundle",
+    "build_bundle",
+    "data_fingerprint",
+    "latest_version",
+    "load_bundle",
+    "np",
+    "save_bundle",
+]

@@ -23,7 +23,7 @@ def test_core_dependency_imports(module):
 def test_package_is_installed_from_src():
     # A src-layout package must be imported from the installed package, not from the repo root.
     assert "src" in hungrezy_ml.__file__.replace("\\", "/").split("/")
-    assert hungrezy_ml.__version__ == "0.1.0"
+    assert hungrezy_ml.__version__ == "1.0.0rc1"
 
 
 def test_matplotlib_works_headless(tmp_path):

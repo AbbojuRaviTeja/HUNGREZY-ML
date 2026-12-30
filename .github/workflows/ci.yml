@@ -22,7 +22,7 @@ jobs:
       - run: uv sync --frozen
       - run: uv run ruff check .
       - run: uv run ruff format --check .
-      - run: uv run pytest -q
+      - run: uv run pytest -q --cov=hungrezy_ml --cov-report=term --cov-fail-under=90
 
   docker:
     runs-on: ubuntu-latest
@@ -31,10 +31,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build image
         run: docker build -t hungrezy-ml:ci .
-      - name: Smoke test (service starts and reports not-ready without a model)
+      - name: Smoke test (starts without a model, reports not-ready, enforces the token)
         run: |
-          docker run -d --name ml -p 8000:8000 hungrezy-ml:ci
+          docker run -d --name ml -p 8000:8000 -e HUNGREZY_SERVICE_TOKEN=ci-only-token-0123456789 hungrezy-ml:ci
           for i in $(seq 1 30); do curl -fs localhost:8000/health && break; sleep 1; done
           curl -fs localhost:8000/health
           curl -s localhost:8000/ready | grep -q '"ready":false'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8000/models/status)" = 401
+          curl -fs -H "Authorization: Bearer ci-only-token-0123456789" localhost:8000/models/status | grep -q '"loaded":false'
           docker logs ml

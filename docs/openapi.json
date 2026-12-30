@@ -1598,7 +1598,7 @@
   "info": {
     "description": "\nRestaurant recommendations for HUNGREZY: candidate generation from content, collaborative\nfiltering, matrix factorisation, popularity and geography; a tuned weighted blend; MMR\ndiversity; cold-start strategies for new users and new restaurants.\n\nInternal service: send `Authorization: Bearer <HUNGREZY_SERVICE_TOKEN>` when a token is\nconfigured. Errors have the shape `{\"error\": {\"code\", \"message\", \"request_id\"}}`.\n",
     "title": "HUNGREZY ML service",
-    "version": "0.1.0"
+    "version": "1.0.0rc1"
   },
   "openapi": "3.1.0",
   "paths": {

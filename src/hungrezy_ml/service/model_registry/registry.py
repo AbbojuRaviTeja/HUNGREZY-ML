@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -44,8 +45,11 @@ from hungrezy_ml.service.model_registry.validation import BundleValidationError,
 log = logging.getLogger("hungrezy.service.registry")
 
 
-def _major(v: str) -> str:
-    return str(v).split(".")[0]
+def _major(v: str) -> int:
+    """Leading integer of a version string ("10.2.1" -> 10, "1.0.0rc1" -> 1). Compared as a
+    number: as text, "10" < "9"."""
+    m = re.match(r"\s*(\d+)", str(v))
+    return int(m.group(1)) if m else -1
 
 
 @dataclass

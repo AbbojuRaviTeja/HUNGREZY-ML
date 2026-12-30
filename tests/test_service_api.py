@@ -330,6 +330,9 @@ def test_settings_validation():
     assert s.rate_limit_per_min == 600 and s.auth_enabled
     assert TOKEN not in repr(s)  # secrets stay out of logs
     assert Settings.from_env({}).rate_limit_per_min == 0
+    # constructing Settings directly follows the same environment rule
+    assert Settings(env="test").rate_limit_per_min == 0
+    assert Settings(env="production", service_token=TOKEN).rate_limit_per_min == 600
 
 
 def test_token_bucket():
@@ -450,6 +453,10 @@ def test_registry_picks_newest_good_version_and_falls_back(tmp_path, bundle):
 def test_metadata_compatibility_rules():
     assert check_metadata({"bundle_format": 99})[0].startswith("bundle_format 99")
     assert "newer" in check_metadata({"package_version": "99.0.0"})[0]
+    from hungrezy_ml.service.model_registry.registry import _major
+
+    assert _major("10.0.0") > _major("9.9.9")  # numeric, not text, comparison
+    assert _major("1.0.0rc1") == 1
     reason, _ = check_metadata({"library_versions": {"numpy": "1.0.0"}})
     assert "major version" in reason
     from hungrezy_ml.service.model_registry.bundle import library_versions
@@ -506,3 +513,17 @@ def test_reload_swaps_in_a_new_version_and_clears_the_cache(tmp_path, bundle):
         assert c.post("/models/reload").json()["model_version"] == "v2"
         assert not post(c, "personalized", user_id="u2", k=2).json()["cached"]
         assert post(c, "personalized", user_id="u2", k=2).json()["model_version"] == "v2"
+
+
+def test_old_bundle_class_path_still_unpickles():
+    """Bundles saved before the package split stored `hungrezy_ml.service.bundle.ModelBundle`."""
+    import pickle
+
+    from hungrezy_ml.service import bundle as legacy
+    from hungrezy_ml.service.model_registry.bundle import ModelBundle
+
+    assert legacy.ModelBundle is ModelBundle
+    old = pickle.dumps(ModelBundle, protocol=0).replace(  # text opcodes: no length prefixes
+        b"hungrezy_ml.service.model_registry.bundle", b"hungrezy_ml.service.bundle"
+    )
+    assert pickle.loads(old) is ModelBundle

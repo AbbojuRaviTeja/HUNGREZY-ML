@@ -5,6 +5,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import hungrezy_ml
 from conftest import make_business, make_review, write_jsonl
 from hungrezy_ml.data import ingest
 from hungrezy_ml.data.ingest import IngestError, check_raw_files, convert_entity, manifest_path
@@ -174,7 +175,7 @@ def test_manifest_records_lineage(raw_dir, out_dir):
     m = json.loads(manifest_path(out_dir / "business.parquet").read_text())
     assert m["rows_written"] == 25
     assert m["source_bytes"] == (raw_dir / get_spec("business").filename).stat().st_size
-    assert m["package_version"] == "0.1.0"
+    assert m["package_version"] == hungrezy_ml.__version__
     assert m["created_at"] == stats.created_at
 
 

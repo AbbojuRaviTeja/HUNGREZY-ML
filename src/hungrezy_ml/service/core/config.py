@@ -51,7 +51,7 @@ class Settings:
     model_dir: Path | None = None
     model_version: str | None = None
     service_token: str | None = field(default=None, repr=False)  # never in repr / logs
-    rate_limit_per_min: float = 600.0
+    rate_limit_per_min: float | None = None  # None: 600 in production, otherwise off
     rate_limit_burst: int = 60
     request_timeout_s: float = 2.0
     cache_ttl_s: float = 60.0
@@ -68,6 +68,9 @@ class Settings:
             raise ValueError("HUNGREZY_SERVICE_TOKEN is required when HUNGREZY_ENV=production")
         if self.service_token is not None and len(self.service_token) < 16:
             raise ValueError("HUNGREZY_SERVICE_TOKEN must be at least 16 characters")
+        if self.rate_limit_per_min is None:
+            default = 600.0 if self.env == "production" else 0.0
+            object.__setattr__(self, "rate_limit_per_min", default)
 
     @property
     def auth_enabled(self) -> bool:
