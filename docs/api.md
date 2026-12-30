@@ -24,7 +24,7 @@ the code generates. When the service is running, Swagger UI is at `/docs`.
 | `GET /health` | Liveness: the process is up |
 | `GET /ready` | Readiness: a model is loaded |
 | `GET /metrics` | Prometheus metrics |
-| `POST /v1/recommendations` and other `/v1/*` routes | The HUNGREZY-B backend contract (unchanged) |
+| `POST /v1/recommendations` and other `/v1/*` routes | The HUNGREZY-B backend contract. Each item carries an optional `source`: the candidate generator with the largest weighted share of its score (`similarity` on similar lists), which the backend logs per impression |
 
 ### Request
 

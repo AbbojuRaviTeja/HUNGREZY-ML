@@ -19,7 +19,7 @@ def v1_recommend(body: MlRecommendRequest, engine: Engine, request: Request) -> 
     count(request, "v1", len(rows))
     return MlRecommendResponse(
         model_version=engine.version,
-        items=[MlItem(business_id=b, score=s, reason=r) for b, s, r in rows],
+        items=[MlItem(business_id=b, score=s, reason=r, source=src) for b, s, r, src in rows],
     )
 
 
@@ -30,7 +30,7 @@ def v1_similar(
     rows = engine.similar_ids(business_id, k)  # unknown id -> 404 via the error handler
     return MlRecommendResponse(
         model_version=engine.version,
-        items=[MlItem(business_id=b, score=s, reason=r) for b, s, r in rows],
+        items=[MlItem(business_id=b, score=s, reason=r, source=src) for b, s, r, src in rows],
     )
 
 

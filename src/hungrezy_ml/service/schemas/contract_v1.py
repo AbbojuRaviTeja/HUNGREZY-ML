@@ -79,6 +79,9 @@ class MlItem(BaseModel):
     business_id: str
     score: float
     reason: str | None = None
+    # Candidate source that contributed most: content, collaborative, matrix_factorization,
+    # popularity, geographic, or similarity (item-to-item). Optional for older clients.
+    source: str | None = None
 
 
 class MlRecommendResponse(BaseModel):

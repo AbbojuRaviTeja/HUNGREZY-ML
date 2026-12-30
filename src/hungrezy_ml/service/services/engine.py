@@ -371,10 +371,13 @@ class RecommendationEngine:
         wanted = set(req.profile.cuisines) | {c for i in liked for c in self._cuisines[i]}
         return self._explain(item, hist_items, hist_values, wanted, RecommendationFilters())
 
-    def recommend_profile(self, req: MlRecommendRequest) -> list[tuple[str, float, str]]:
+    def recommend_profile(self, req: MlRecommendRequest) -> list[tuple[str, float, str, str]]:
         """Score from a profile sent by the backend (see contract_v1.py).
 
-        Returns (business_id, score, reason) for the top k open, non-excluded places. With
+        Returns (business_id, score, reason, source) for the top k open, non-excluded places.
+        `source` is the candidate source that contributed most to the item's score (weight x
+        normalised score among the sources that nominated it), in the public vocabulary of
+        schemas/recommendations.py (content, collaborative, matrix_factorization, ...). With
         `context`, the location drives geographic candidates and distance decay, the radius
         is a hard filter, the hour feeds time-of-day relevance and diversity turns on MMR.
         Live business rules (opening status, ...) are re-checked by the backend.
@@ -407,12 +410,35 @@ class RecommendationEngine:
         strategy = "personalized" if liked else ("preferences" if has_tokens else "popular")
         ids = b.items["business_id"].to_numpy()
         return [
-            (str(ids[i]), round(float(s), 6), self._reasons(int(i), strategy, wanted)[0])
-            for i, s in zip(res.items, res.scores, strict=True)
+            (
+                str(ids[i]),
+                round(float(s), 6),
+                self._reasons(int(i), strategy, wanted)[0],
+                primary_source(res, r),
+            )
+            for r, (i, s) in enumerate(zip(res.items, res.scores, strict=True))
         ]
 
-    def similar_ids(self, business_id: str, k: int) -> list[tuple[str, float, str]]:
+    def similar_ids(self, business_id: str, k: int) -> list[tuple[str, float, str, str]]:
+        """Item-to-item neighbours (content + ALS cosine blend): source "similarity"."""
         return [
-            (r.business_id, r.score, r.reasons[0] if r.reasons else "Similar place")
+            (r.business_id, r.score, r.reasons[0] if r.reasons else "Similar place", "similarity")
             for r in self.similar_restaurants(business_id, k)
         ]
+
+
+def primary_source(res, row: int) -> str:
+    """The nominating source with the largest weight x normalised score for result `row`."""
+    from hungrezy_ml.service.schemas.recommendations import PUBLIC_SOURCE
+
+    nominated = [n for n in res.nominated_by[row] if n in PUBLIC_SOURCE]
+    if not nominated:
+        return "popularity"
+    comps = res.components.iloc[row] if len(res.components) > row else {}
+
+    def contribution(n: str) -> float:
+        v = comps.get(n) if hasattr(comps, "get") else None
+        v = 0.0 if v is None or v != v else float(v)  # NaN: the source cannot score it
+        return res.weights.get(n, 0.0) * v
+
+    return PUBLIC_SOURCE[max(nominated, key=contribution)]

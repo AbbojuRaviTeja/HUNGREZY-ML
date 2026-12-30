@@ -55,9 +55,20 @@ def test_response_matches_backend_zod_schema(client):
     data = r.json()
     assert set(data) == {"model_version", "items"}
     for item in data["items"]:
-        assert set(item) == {"business_id", "score", "reason"}
+        assert set(item) == {"business_id", "score", "reason", "source"}
         assert isinstance(item["business_id"], str) and isinstance(item["score"], float)
         assert item["reason"] is None or isinstance(item["reason"], str)
+        assert item["source"] in SOURCES
+
+
+SOURCES = {"content", "collaborative", "matrix_factorization", "popularity", "geographic"}
+
+
+def test_source_follows_the_profile(client):
+    hist = client.post("/v1/recommendations", json=body(interactions=[ev("b1"), ev("b2")])).json()
+    assert {i["source"] for i in hist["items"]} <= SOURCES
+    sim = client.get("/v1/restaurants/b2/similar", params={"k": 3}).json()
+    assert {i["source"] for i in sim["items"]} == {"similarity"}
 
 
 @pytest.mark.parametrize(
