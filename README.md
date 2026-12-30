@@ -60,7 +60,7 @@ uv run python -m hungrezy_ml.evaluation.mf_study            # MF / SVD / ALS / B
 uv run python -m hungrezy_ml.evaluation.hybrid_study        # hybrid weights, normalisation, distance decay, MMR, cold start
 uv run python -m hungrezy_ml.evaluation.ranking_study       # LambdaRank vs the blend, model selection, MLflow runs
 uv run python -m hungrezy_ml.nlp.sentiment                  # review aspect sentiment (optional)
-uv run python -m hungrezy_ml.service.bundle --signals       # train and save a serving bundle
+uv run python -m hungrezy_ml.service.model_registry.bundle --signals  # train and save a serving bundle
 uv run python -m hungrezy_ml.pipeline.retrain               # retrain + promotion gate
 uv run uvicorn hungrezy_ml.service.app:app --port 8000      # serve (Swagger at /docs)
 ```
@@ -75,17 +75,21 @@ It then retrains the current production config on the same split and promotes th
 only if its test NDCG@k is not worse beyond the tolerance and the sanity checks pass. Every
 decision is logged to `reports/retrain/`.
 
-Service endpoints:
+Service endpoints (full reference, configuration, caching and security design in
+[`docs/api.md`](docs/api.md); OpenAPI spec in [`docs/openapi.json`](docs/openapi.json)):
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /v1/recommendations` | Recommendations for a backend profile (HUNGREZY-B contract) |
-| `GET /v1/restaurants/{id}/similar` | Similar restaurants (contract) |
-| `POST /v1/restaurants/{id}/explanation` | Why a restaurant suits a backend profile |
-| `GET /users/{id}/recommendations` | Recommendations for a known user; `lat`/`lon`, `hour`, `diversity` filters |
-| `GET /users/{id}/recommendations/{bid}/explanation` | Exact "because you liked X" contributions plus other reasons |
-| `GET /search?q=` | Free-text semantic search (LSA) |
-| `GET /metrics` | Prometheus metrics |
+| `POST /recommendations/{personalized,hybrid,content,collaborative}` | Ranked restaurants with score, rank, source, explanation features and model version |
+| `POST /recommendations/similar` | Similar restaurants |
+| `POST /recommendations/explain` | Per-signal features and reasons for one user and restaurant pair |
+| `GET /models/status`, `POST /models/reload` | Loaded and available model versions, cache statistics; hot reload |
+| `GET /health`, `GET /ready`, `GET /metrics` | Liveness, readiness, Prometheus metrics |
+| `POST /v1/recommendations`, `/v1/restaurants/{id}/*` | HUNGREZY-B backend contract |
+| `GET /users/{id}/recommendations`, `GET /search?q=` | Browse routes for known users, semantic search |
+
+Set `HUNGREZY_SERVICE_TOKEN` to require a bearer token from callers. `HUNGREZY_ENV=production`
+requires the token and turns rate limiting on.
 
 ## Common commands
 
@@ -123,7 +127,7 @@ the real Yelp data yet**, so there are no real accuracy numbers.
 | Hybrid engine: candidate generation, normalisation, tuned weighted blend, distance decay, MMR, cold start | Tested; math and synthetic results in `docs/hybrid_engine.md` |
 | Learning to rank (LightGBM LambdaRank), model selection, MLflow tracking | Tested; protocol and synthetic results in `docs/evaluation.md` |
 | Offline evaluation (global and per-user temporal splits, graded ranking metrics, coverage, popularity bias, RMSE/MAE, bootstrap) | Tested |
-| FastAPI service, model bundles, Docker image, CI | Tested; CI green |
+| FastAPI service: model registry with compatibility checks, staged inference pipeline, response cache (memory/Redis), auth, rate limiting, timeouts, structured logs | Tested, including a real uvicorn process over HTTP; design in `docs/api.md` |
 | Prometheus metrics, gated retraining | Tested |
 | Tips, check-ins and app events as model signals | Tested |
 | Review aspect sentiment, semantic search, explanations | Tested; no PyTorch models yet |
